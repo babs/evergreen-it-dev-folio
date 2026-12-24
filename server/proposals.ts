@@ -427,6 +427,12 @@ export async function listPageProposals(user: User, entry: PageIndexEntry): Prom
   return out;
 }
 
+export async function resolveAuthorizedProposalSpace(user: User, id: string): Promise<string | null> {
+  const row = await loadRow(id);
+  if (!row || !(await mayReview(user, row))) return null;
+  return row.space_slug;
+}
+
 export async function getProposal(user: User, id: string): Promise<PageProposalDetail> {
   const row = await loadRow(id);
   if (!row || !(await mayReview(user, row))) throw notFound('proposal');

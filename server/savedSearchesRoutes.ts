@@ -12,6 +12,7 @@
 import type { FastifyInstance } from 'fastify';
 import { createSavedSearchBodySchema, type SavedSearchesResponse } from '../shared/contracts.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { conflict, notFound } from './errors.js';
 import { createSavedSearch, deleteSavedSearch, listSavedSearches, MAX_SAVED_SEARCHES } from './savedSearches.js';
 import { parseBody } from './validate.js';
@@ -19,7 +20,8 @@ import { parseBody } from './validate.js';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function registerSavedSearchRoutes(app: FastifyInstance): void {
-  app.get('/api/me/saved-searches', async (request): Promise<SavedSearchesResponse> => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/me/saved-searches', noneRoute, async (request): Promise<SavedSearchesResponse> => {
     const user = request.authUser!;
     const all = await listSavedSearches(user.id);
     const pinned = all.some((s) => s.space !== null);
@@ -27,7 +29,7 @@ export function registerSavedSearchRoutes(app: FastifyInstance): void {
     return { searches: all.filter((s) => s.space === null || visible.has(s.space)) };
   });
 
-  app.post('/api/me/saved-searches', async (request, reply) => {
+  app.post('/api/me/saved-searches', noneRoute, async (request, reply) => {
     session.requireWriteScope(request);
     const user = request.authUser!;
     const body = parseBody(createSavedSearchBodySchema, request.body);
@@ -39,7 +41,7 @@ export function registerSavedSearchRoutes(app: FastifyInstance): void {
     return created;
   });
 
-  app.delete('/api/me/saved-searches/:id', async (request, reply) => {
+  app.delete('/api/me/saved-searches/:id', noneRoute, async (request, reply) => {
     session.requireWriteScope(request);
     const { id } = request.params as { id: string };
     if (!UUID_RE.test(id) || !(await deleteSavedSearch(request.authUser!.id, id))) throw notFound('saved search');

@@ -28,12 +28,14 @@
  * useless. Nothing here logs a code, a token, a nonce or a ticket.
  */
 import { createHash } from 'node:crypto';
+import { clusterRoute } from '../../cluster/routeConfig.js';
 import { entraIssuerV2, verifyEntraIdToken } from './teamsSso.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { cookiesSecure } from '../../auth/session.js';
 import { escapeHtml } from '../../oauth/consentPage.js';
 import { exchangeAuthorizationCode } from '../../oauth/exchange.js';
 import { issuerFor, mcpResourceFor } from '../../oauth/routes.js';
+import { __resetRateLimitBucketForTests, checkClusterRateLimit } from '../../rateLimit.js';
 import { resolveTextLanguage, serverText, type ServerTextKey } from '../../serverText.js';
 import { PLATFORM_LABEL, slackConfig, teamsConfig, type ChatPlatform } from './config.js';
 import { chatFetch } from './http.js';
@@ -224,22 +226,18 @@ export function decodeSlackIdToken(idToken: string): Record<string, unknown> | n
 // Routes (public scope: each does its own checks)
 // ---------------------------------------------------------------------------
 
-const hits = new Map<string, number[]>();
-function limited(ip: string): boolean {
-  const now = Date.now();
-  const recent = (hits.get(ip) ?? []).filter((t) => t > now - 60_000);
-  recent.push(now);
-  hits.set(ip, recent);
-  if (hits.size > 5000) hits.clear();
-  return recent.length > 30;
+const CONNECT_BUCKET = 'chat-connect';
+async function limited(ip: string): Promise<boolean> {
+  return (await checkClusterRateLimit(CONNECT_BUCKET, ip, 30, 60_000)).limited;
 }
 export function __resetConnectRateLimitForTests(): void {
-  hits.clear();
+  __resetRateLimitBucketForTests(CONNECT_BUCKET);
 }
 
 export function registerChatConnectRoutes(app: FastifyInstance): void {
-  app.get('/api/integrations/slack/connect', async (request, reply) => {
-    if (limited(request.ip)) return failPage(request, reply, 429, 'chat.failed');
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/integrations/slack/connect', noneRoute, async (request, reply) => {
+    if (await limited(request.ip)) return failPage(request, reply, 429, 'chat.failed');
     const cfg = slackConfig();
     if (!cfg) return failPage(request, reply, 404, 'chat.notConfigured', 'slack');
     const oidcNonce = randomSecret(16);
@@ -257,7 +255,7 @@ export function registerChatConnectRoutes(app: FastifyInstance): void {
     return reply.redirect(u.toString(), 302);
   });
 
-  app.get('/api/integrations/slack/oidc/callback', async (request, reply) => {
+  app.get('/api/integrations/slack/oidc/callback', noneRoute, async (request, reply) => {
     const cfg = slackConfig();
     if (!cfg) return failPage(request, reply, 404, 'chat.notConfigured', 'slack');
     const q = asParams(request.query);
@@ -306,8 +304,8 @@ export function registerChatConnectRoutes(app: FastifyInstance): void {
     return redirectToFolioConsent(request, reply, 'slack', attempt.nonce, challenge);
   });
 
-  app.get('/api/integrations/teams/connect', async (request, reply) => {
-    if (limited(request.ip)) return failPage(request, reply, 429, 'chat.failed');
+  app.get('/api/integrations/teams/connect', noneRoute, async (request, reply) => {
+    if (await limited(request.ip)) return failPage(request, reply, 429, 'chat.failed');
     const cfg = teamsConfig();
     if (!cfg) return failPage(request, reply, 404, 'chat.notConfigured', 'teams');
     // Fail closed: without the client secret the Microsoft sign-in cannot run, and a link made without it could be planted.
@@ -325,7 +323,7 @@ export function registerChatConnectRoutes(app: FastifyInstance): void {
   });
 
   // Microsoft's sign-in comes back here: whoever is in this browser must be the Teams user of the ticket.
-  app.get('/api/integrations/teams/connect/callback', async (request, reply) => {
+  app.get('/api/integrations/teams/connect/callback', noneRoute, async (request, reply) => {
     const cfg = teamsConfig();
     if (!cfg) return failPage(request, reply, 404, 'chat.notConfigured', 'teams');
     if (!cfg.appPassword) return failPage(request, reply, 503, 'chat.teamsNoSecret');
@@ -382,7 +380,7 @@ export function registerChatConnectRoutes(app: FastifyInstance): void {
   });
 
   // The person confirmed on the naming page: on to Folio's login and consent screen.
-  app.get('/api/integrations/teams/connect/continue', async (request, reply) => {
+  app.get('/api/integrations/teams/connect/continue', noneRoute, async (request, reply) => {
     const nonce = request.cookies?.[CONNECT_COOKIE];
     const pending = nonce ? await getPending(nonce) : undefined;
     // Only an attempt whose Microsoft sign-in is done (the nonce of that step is cleared by setPendingIdentity).
@@ -392,7 +390,7 @@ export function registerChatConnectRoutes(app: FastifyInstance): void {
   });
 
   // Folio's own OAuth comes back here, for both platforms.
-  app.get('/api/integrations/chat/callback', async (request, reply) => {
+  app.get('/api/integrations/chat/callback', noneRoute, async (request, reply) => {
     const q = asParams(request.query);
     const attempt = await boundAttempt(request, q.state);
     const identity = attempt?.pending.identity;

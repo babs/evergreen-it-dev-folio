@@ -3,11 +3,12 @@
  * OpenID metadata) a stub serves in place of login.botframework.com; link-unfurling invokes into
  * a real Fastify app on a real PG schema; the sign-in popup flow played request by request.
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Resvg } from '@resvg/resvg-js';
 import type { FastifyInstance } from 'fastify';
-import { SignJWT, exportJWK, generateKeyPair, type CryptoKey, type JWK } from 'jose';
+import { SignJWT, decodeJwt, exportJWK, generateKeyPair, type CryptoKey, type JWK } from 'jose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { User } from '../../../shared/contracts.js';
 import * as authStore from '../../auth/store.js';
@@ -221,6 +222,22 @@ describe('composeExtension/queryLink', () => {
     expect(png.headers['content-type']).toBe('image/png');
     expect((await app.inject(pathOf(signedImage).replace(/\.png$/, 'invalid.png'))).statusCode).toBe(404);
     expect((await app.inject('/a/teams-card/image.png')).statusCode).toBe(404);
+
+    // A card URL signed before the HKDF keys (30 days) still opens; the same claims under any other key do not.
+    const claims = decodeJwt(/teams-card\/(.+)\.png$/.exec(signedImage)![1]!);
+    const resign = async (seed: string, exp: number | string = claims.exp!) =>
+      new SignJWT({ page: claims.page, sha: claims.sha })
+        .setProtectedHeader({ alg: 'HS256' })
+        .setAudience('folio-teams-card-image')
+        .setSubject(claims.sub!)
+        .setExpirationTime(exp)
+        .sign(createHash('sha256').update(seed).digest());
+    const status = async (token: string) => (await app.inject(`/a/teams-card/${token}.png`)).statusCode;
+    const legacySeed = `folio-teams-card-image:${process.env.FOLIO_SECRET}`;
+    expect(await status(await resign(legacySeed))).toBe(200);
+    expect(await status(await resign(legacySeed, Math.floor(Date.now() / 1000) - 60))).toBe(404);
+    expect(await status(await resign('folio-teams-card-image:another-secret'))).toBe(404);
+    expect(await status(await resign(process.env.FOLIO_SECRET!))).toBe(404);
 
     const guide = await storage.requireEntry(guideId);
     const coverUrl = 'https://cdn.example.org/guide-cover.png';

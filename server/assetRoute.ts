@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import * as assets from './assets.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { notFound } from './errors.js';
 import { serveHeaders } from './safeServe.js';
 
@@ -15,7 +16,7 @@ import { serveHeaders } from './safeServe.js';
  * other file an opaque download (F-04).
  */
 export function registerAssetRoute(app: FastifyInstance): void {
-  app.get('/a/:sha/:filename', async (request, reply) => {
+  app.get('/a/:sha/:filename', clusterRoute({ kind: 'none' }, 'none'), async (request, reply) => {
     const { sha } = request.params as { sha: string; filename: string };
     const asset = await assets.getAsset(sha);
     if (!asset) throw notFound('asset');

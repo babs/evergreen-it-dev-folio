@@ -16,12 +16,13 @@ import type { FastifyInstance } from 'fastify';
 import { decideProposalBodySchema, updateAgentSettingsBodySchema, type PageProposalsResponse, type ProposalListResponse } from '../shared/proposals.js';
 import { recordAudit } from './audit.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { assertNotDemo } from './demo.js';
 import * as proposals from './proposals.js';
 import { parseBody } from './validate.js';
 
 export function registerProposalRoutes(app: FastifyInstance): void {
-  app.patch('/api/spaces/:space/agent-settings', async (request) => {
+  app.patch('/api/spaces/:space/agent-settings', clusterRoute({ kind: 'param', name: 'space' }, 'member', true), async (request) => {
     assertNotDemo('Changing the agent write mode');
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
@@ -33,7 +34,7 @@ export function registerProposalRoutes(app: FastifyInstance): void {
     return { slug: space, agentWriteMode: body.agentWriteMode };
   });
 
-  app.get('/api/spaces/:space/proposals', async (request): Promise<ProposalListResponse> => {
+  app.get('/api/spaces/:space/proposals', clusterRoute({ kind: 'param', name: 'space' }, 'member'), async (request): Promise<ProposalListResponse> => {
     const { space } = request.params as { space: string };
     const { status } = request.query as { status?: string };
     await session.requireSpaceRole(request, space, 'editor');
@@ -42,18 +43,18 @@ export function registerProposalRoutes(app: FastifyInstance): void {
     return { items, pendingCount: status === 'decided' ? (await proposals.listProposals(user, space)).length : items.length };
   });
 
-  app.get('/api/pages/:id/proposals', async (request): Promise<PageProposalsResponse> => {
+  app.get('/api/pages/:id/proposals', clusterRoute({ kind: 'page', param: 'id' }, 'member'), async (request): Promise<PageProposalsResponse> => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     return { items: await proposals.listPageProposals(request.authUser!, entry) };
   });
 
-  app.get('/api/proposals/:id', async (request) => {
+  app.get('/api/proposals/:id', clusterRoute({ kind: 'proposal', param: 'id' }, 'member'), async (request) => {
     const { id } = request.params as { id: string };
     return proposals.getProposal(request.authUser!, id);
   });
 
-  app.post('/api/proposals/:id/decision', async (request) => {
+  app.post('/api/proposals/:id/decision', clusterRoute({ kind: 'proposal', param: 'id' }, 'member', true), async (request) => {
     const { id } = request.params as { id: string };
     session.requireCookieAuth(request);
     const body = parseBody(decideProposalBodySchema, request.body);

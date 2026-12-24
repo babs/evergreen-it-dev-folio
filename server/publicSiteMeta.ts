@@ -20,16 +20,17 @@
  * `description`, `image` / `cover`, `unlisted`. Never throws: any failure
  * leaves the caller with the plain shell.
  */
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as yamlModule from 'js-yaml';
-import { readRepoTextFile } from './cluster/lateWrite.js';
-import { PUBLIC_SITE_PATH_PREFIX } from '../shared/contracts.js';
+import * as cluster from './cluster/index.js';
+import * as spaceFs from './cluster/spaceFs.js';
+import { PUBLIC_SITE_PATH_PREFIX, type SiteSettings } from '../shared/contracts.js';
 import type { PublicPageSeo, PublicSiteMeta } from './pageMeta.js';
 import {
   canonicalPageUrl,
   canonicalSiteBase,
   findPublicMovedPage,
+  getPublicSiteMeta,
   getPublicSpace,
   isPublicPage,
   publicHomePageId,
@@ -70,16 +71,12 @@ function text(v: unknown, max: number): string | undefined {
   return t ? t.slice(0, max) : undefined;
 }
 
-/** Parses the SEO keys of a front matter block (pure). */
-export function seoFieldsFromMarkdown(raw: string): PageSeoFields {
-  const m = FRONT_MATTER_RE.exec(raw);
-  if (!m) return { unlisted: false };
-  let data: unknown;
-  try {
-    data = yaml.load(m[1], { schema: yaml.JSON_SCHEMA });
-  } catch {
-    return { unlisted: false };
-  }
+function isSpaceOwnershipLostError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'SpaceOwnershipLostError';
+}
+
+/** Extracts SEO keys from an already-parsed front matter object (pure). */
+export function seoFieldsFromFrontmatter(data: unknown): PageSeoFields {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return { unlisted: false };
   const d = data as Record<string, unknown>;
   const unlisted = d.unlisted === true || (typeof d.unlisted === 'string' && /^(true|yes)$/i.test(d.unlisted.trim()));
@@ -91,19 +88,48 @@ export function seoFieldsFromMarkdown(raw: string): PageSeoFields {
   };
 }
 
-/** The SEO front matter of a doc page (other kinds have none), cached by the file's mtime and size. */
-export async function pageSeoFields(entry: Pick<PageIndexEntry, 'absPath' | 'kind'>): Promise<PageSeoFields> {
-  if (entry.kind !== 'doc') return { unlisted: false };
+/** Parses the SEO keys of a front matter block (pure). */
+export function seoFieldsFromMarkdown(raw: string): PageSeoFields {
+  const m = FRONT_MATTER_RE.exec(raw);
+  if (!m) return { unlisted: false };
+  let data: unknown;
   try {
-    const st = await fs.lstat(entry.absPath);
+    data = yaml.load(m[1], { schema: yaml.JSON_SCHEMA });
+  } catch {
+    return { unlisted: false };
+  }
+  return seoFieldsFromFrontmatter(data);
+}
+
+type PageSeoEntry = Pick<PageIndexEntry, 'absPath' | 'kind'> &
+  Partial<Pick<PageIndexEntry, 'seoUnlisted' | 'seoTitle' | 'seoDescription' | 'seoImage'>>;
+
+/** The SEO front matter of a doc page (other kinds have none). In active-active mode reads PG only and fails closed on NULL. */
+export async function pageSeoFields(entry: PageSeoEntry): Promise<PageSeoFields> {
+  if (entry.kind !== 'doc') return { unlisted: false };
+  if (cluster.clusterConfig()?.mode === 'active-active') {
+    if (entry.seoUnlisted === null || entry.seoUnlisted === undefined) {
+      // Fail closed after migration 085 before the space is scanned: unlisted -> noindex and omitted from sitemap.
+      return { unlisted: true };
+    }
+    return {
+      unlisted: entry.seoUnlisted,
+      ...(entry.seoTitle ? { title: entry.seoTitle } : {}),
+      ...(entry.seoDescription ? { description: entry.seoDescription } : {}),
+      ...(entry.seoImage ? { image: entry.seoImage } : {}),
+    };
+  }
+  try {
+    const st = await spaceFs.lstat(entry.absPath);
     if (!st.isFile()) return { unlisted: false };
     const hit = fmCache.get(entry.absPath);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value;
-    const value = seoFieldsFromMarkdown(await readRepoTextFile(entry.absPath));
+    const value = seoFieldsFromMarkdown(await spaceFs.readTextFile(entry.absPath));
     if (fmCache.size >= FM_CACHE_MAX) fmCache.clear();
     fmCache.set(entry.absPath, { mtimeMs: st.mtimeMs, size: st.size, value });
     return value;
-  } catch {
+  } catch (err) {
+    if (isSpaceOwnershipLostError(err)) throw err;
     return { unlisted: false };
   }
 }
@@ -170,20 +196,41 @@ export async function resolvePublicSiteHead(hostname: string | undefined, pathna
       rest = m[2] ?? '';
     }
     const route = routeOf(rest, hostMode);
-    const site = await readSiteSettings(record.slug).catch(() => ({}) as Awaited<ReturnType<typeof readSiteSettings>>);
+    let site: SiteSettings;
+    let favicon: string | undefined;
+    let ogImage: string | undefined;
+    if (cluster.clusterConfig()?.mode === 'active-active') {
+      const meta = await getPublicSiteMeta(record.slug);
+      // Fail closed when spaces.public_site_meta IS NULL: keep llms off until the space is scanned.
+      site = meta ? meta.settings : ({ llms: false } as SiteSettings);
+      const assetAbsPg = (name: string | undefined): string | undefined => {
+        if (!name || !meta?.assets) return undefined;
+        const st = meta.assets[name];
+        return st ? siteAssetUrl(record!.slug, name, st.version) : undefined;
+      };
+      favicon = assetAbsPg(site.favicon);
+      ogImage = assetAbsPg(site.ogImage);
+    } else {
+      site = await readSiteSettings(record.slug).catch((err) => {
+        if (isSpaceOwnershipLostError(err)) throw err;
+        return {} as SiteSettings;
+      });
+      const assetAbs = async (name: string | undefined): Promise<string | undefined> => {
+        if (!name) return undefined;
+        const st = await statSiteAsset(record!.slug, name).catch((err) => {
+          if (isSpaceOwnershipLostError(err)) throw err;
+          return null;
+        });
+        return st ? siteAssetUrl(record!.slug, name, st.version) : undefined;
+      };
+      favicon = await assetAbs(site.favicon);
+      ogImage = await assetAbs(site.ogImage);
+    }
     const siteTitle = site.title?.trim() || record.name;
     const base = canonicalSiteBase(record, requestOrigin);
     const origin = new URL(base).origin;
     const homePageId = await publicHomePageId(record.slug);
     const indexable = siteIndexable(record);
-
-    const assetAbs = async (name: string | undefined): Promise<string | undefined> => {
-      if (!name) return undefined;
-      const st = await statSiteAsset(record!.slug, name).catch(() => null);
-      return st ? siteAssetUrl(record!.slug, name, st.version) : undefined;
-    };
-    const favicon = await assetAbs(site.favicon);
-    const ogImage = await assetAbs(site.ogImage);
 
     let entry: PageIndexEntry | undefined;
     let status: 200 | 404 = 200;
@@ -232,7 +279,8 @@ export async function resolvePublicSiteHead(hostname: string | undefined, pathna
         : {}),
     };
     return { site: { slug: record.slug, name: record.name, hostMode, seo }, status };
-  } catch {
+  } catch (err) {
+    if (isSpaceOwnershipLostError(err)) throw err;
     return undefined;
   }
 }

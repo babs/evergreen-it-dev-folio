@@ -22,6 +22,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { codexEnabled } from './providerFlags.js';
 import { TOOL_RESULT_MAX_CHARS, capText, chatToolDefinitions, normalizeToolOutput, validateToolInput } from './runtime/agentLoop.js';
 
@@ -109,7 +110,8 @@ function bearerToken(request: FastifyRequest): string {
 }
 
 export function registerCodexRunMcpRoutes(app: FastifyInstance): void {
-  app.post(`${ROUTE_PREFIX}/:id/mcp`, { bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.post(`${ROUTE_PREFIX}/:id/mcp`, { bodyLimit: 8 * 1024 * 1024, ...noneRoute }, async (request, reply) => {
     // Not loopback, or Codex off: the same answer as a path that does not exist.
     if (!codexEnabled() || !isLoopbackRequest(request)) return reply.callNotFound();
     const endpoint = endpoints.get((request.params as { id: string }).id);
@@ -141,6 +143,6 @@ export function registerCodexRunMcpRoutes(app: FastifyInstance): void {
     if (!codexEnabled() || !isLoopbackRequest(request)) return reply.callNotFound();
     return reply.status(405).header('allow', 'POST').send({ jsonrpc: '2.0', error: { code: -32000, message: 'method not allowed' }, id: null });
   };
-  app.get(`${ROUTE_PREFIX}/:id/mcp`, notAllowed);
-  app.delete(`${ROUTE_PREFIX}/:id/mcp`, notAllowed);
+  app.get(`${ROUTE_PREFIX}/:id/mcp`, noneRoute, notAllowed);
+  app.delete(`${ROUTE_PREFIX}/:id/mcp`, noneRoute, notAllowed);
 }

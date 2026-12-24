@@ -10,6 +10,7 @@ import type { AuditLogPage } from '../shared/contracts.js';
 import * as session from './auth/session.js';
 import { recordAudit } from './audit.js';
 import { auditCsvChunks, listAuditEvents, type AuditExportResult } from './auditLog.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { parseBody } from './validate.js';
 
 function guard(request: Parameters<typeof session.requireCookieAuth>[0]): void {
@@ -18,12 +19,13 @@ function guard(request: Parameters<typeof session.requireCookieAuth>[0]): void {
 }
 
 export function registerAuditRoutes(app: FastifyInstance): void {
-  app.get('/api/admin/audit', async (request): Promise<AuditLogPage> => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/admin/audit', noneRoute, async (request): Promise<AuditLogPage> => {
     guard(request);
     return listAuditEvents(parseBody(auditLogQuerySchema, request.query));
   });
 
-  app.get('/api/admin/audit/export.csv', async (request, reply) => {
+  app.get('/api/admin/audit/export.csv', noneRoute, async (request, reply) => {
     guard(request);
     const filters = parseBody(auditLogQuerySchema, request.query);
     const actorId = request.authUser!.id;

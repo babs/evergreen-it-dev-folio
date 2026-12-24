@@ -20,10 +20,11 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import * as session from '../auth/session.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { parseBody, queryString } from '../validate.js';
 import { assertNotDemoAccount } from '../demo.js';
 import { backfillTrashFromDisk } from './backfill.js';
-import { emptyTrash, getTrashSettings, listTrash, purgeTrashItem, restoreTrashItem, setTrashRetention } from './service.js';
+import { abandonTrashRestore, emptyTrash, getTrashSettings, listTrash, purgeTrashItem, restoreTrashItem, setTrashRetention } from './service.js';
 
 /** PUT /api/trash/settings body. Local to the route (shared/contracts.ts carries only the domain types for this round); null = no auto-purge, ever. */
 const trashSettingsBodySchema = z.object({
@@ -31,7 +32,8 @@ const trashSettingsBodySchema = z.object({
 });
 
 export function registerTrashRoutes(app: FastifyInstance, opts: { skipBootBackfill?: boolean } = {}): void {
-  app.get('/api/trash', async (request) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/trash', noneRoute, async (request) => {
     const limitRaw = queryString(request.query, 'limit');
     const offsetRaw = queryString(request.query, 'offset');
     return listTrash(request.authUser!, request.tokenScopes !== undefined, {
@@ -47,9 +49,9 @@ export function registerTrashRoutes(app: FastifyInstance, opts: { skipBootBackfi
   // Static /settings paths registered alongside the parameterized /:id ones —
   // Fastify's router prefers the static match, and service-side the :id
   // handlers additionally reject any non-uuid id as 404.
-  app.get('/api/trash/settings', async () => getTrashSettings());
+  app.get('/api/trash/settings', noneRoute, async () => getTrashSettings());
 
-  app.put('/api/trash/settings', async (request) => {
+  app.put('/api/trash/settings', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing the trash retention');
     // The one instance-ADMIN endpoint in this file (setTrashRetention rejects
     // a non-admin actor), so it falls under DEV-PLAN round 7's blanket rule:
@@ -63,13 +65,21 @@ export function registerTrashRoutes(app: FastifyInstance, opts: { skipBootBackfi
     return setTrashRetention(request.authUser!, body.retentionDays);
   });
 
-  app.post('/api/trash/:id/restore', async (request) => {
+  app.post('/api/trash/:id/restore', clusterRoute({ kind: 'trash', param: 'id' }, 'trash-visible'), async (request) => {
     const { id } = request.params as { id: string };
     session.requireWriteScope(request);
     return restoreTrashItem(request.authUser!, id, request.tokenScopes !== undefined);
   });
 
-  app.delete('/api/trash/:id', async (request) => {
+  app.post('/api/trash/:id/abandon-restore', clusterRoute({ kind: 'trash', param: 'id' }, 'instance-admin', true), async (request) => {
+    assertNotDemoAccount(request.authUser!, 'Abandoning a restore');
+    session.requireCookieAuth(request);
+    session.requireWriteScope(request);
+    const { id } = request.params as { id: string };
+    return abandonTrashRestore(request.authUser!, id, request.tokenScopes !== undefined);
+  });
+
+  app.delete('/api/trash/:id', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Purging the trash');
     const { id } = request.params as { id: string };
     session.requireWriteScope(request);
@@ -77,7 +87,7 @@ export function registerTrashRoutes(app: FastifyInstance, opts: { skipBootBackfi
   });
 
   // "Empty the trash" — everything the caller can see, optionally one space.
-  app.delete('/api/trash', async (request) => {
+  app.delete('/api/trash', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Emptying the trash');
     session.requireWriteScope(request);
     return emptyTrash(request.authUser!, request.tokenScopes !== undefined, queryString(request.query, 'space') || undefined);

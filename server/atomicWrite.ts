@@ -154,3 +154,49 @@ export async function writeFileAtomicExclusive(dir: string, stem: string, ext: s
     await fs.rm(tmp, { force: true }).catch(() => undefined);
   }
 }
+
+/**
+ * Atomically creates `abs` only if it does not already exist (throws `EEXIST` otherwise).
+ * Writes to a sibling temp file first and publishes via hard link, falling back to O_CREAT|O_EXCL
+ * on filesystems without hard links. In cluster mode routes through the late-write repo hook.
+ */
+export async function writeFileAtomicExclusivePath(abs: string, content: string | Buffer): Promise<void> {
+  await assertInsideOwnRepo(path.dirname(abs));
+  const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  const perform = async (): Promise<void> => {
+    const dir = path.dirname(abs);
+    const name = path.basename(abs);
+    const tmp = tempPathFor(dir, name);
+    try {
+      await fs.writeFile(tmp, bytes);
+      try {
+        await fs.link(tmp, abs);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS') throw err;
+      }
+      // Filesystem without hard links: reserve via atomic mkdir + rename so a failed write never leaves a truncated file.
+      const key = createHash('sha256').update(name.normalize().toLowerCase()).digest('hex');
+      const claim = path.join(dir, `.excl-${key}`);
+      await fs.mkdir(claim);
+      try {
+        try {
+          await fs.lstat(abs);
+          throw Object.assign(new Error(`EEXIST: file already exists, open '${abs}'`), { code: 'EEXIST', path: abs });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+        await fs.rename(tmp, abs);
+      } finally {
+        await fs.rmdir(claim).catch(() => undefined);
+      }
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
+    }
+  };
+  if (repoWriteHook?.tracks(abs)) {
+    return repoWriteHook.write(abs, bytes, perform, { exclusive: true });
+  }
+  return perform();
+}

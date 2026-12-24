@@ -15,7 +15,9 @@
  * own public-site branches in fileAccess.ts, collab.ts and index.ts; they all
  * ask publicSites.ts what is public.
  */
+import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { clusterRoute } from './cluster/routeConfig.js';
 import {
   updateSpacePublicSettingsBodySchema,
   type EmbedPayload,
@@ -29,6 +31,7 @@ import {
 } from '../shared/contracts.js';
 import { recordAudit } from './audit.js';
 import * as session from './auth/session.js';
+import * as cluster from './cluster/index.js';
 import { assertNoDemoPublicHostnames, isDemoMode } from './demo.js';
 import { buildEmbed, parseEmbedDepth } from './embed.js';
 import { notFound } from './errors.js';
@@ -37,6 +40,7 @@ import { getPageLinks } from './indexV2/read.js';
 import { buildPageDoc } from './pageDoc.js';
 import {
   buildPublicSiteInfo,
+  getPublicSiteMeta,
   getPublicSpace,
   findPublicMovedPage,
   getSpacePublicSettings,
@@ -79,24 +83,27 @@ async function requirePublicPage(request: FastifyRequest, site: PublicSpace): Pr
 }
 
 export function registerPublicSiteRoutes(app: FastifyInstance): void {
+  const publicPgMetaRoute = clusterRoute({ kind: 'param', name: 'slug' }, 'public', { pgFastPath: 'site-meta' });
+  const publicOwnerRoute = clusterRoute({ kind: 'param', name: 'slug' }, 'public');
+
   // The site served at this request's Host (subdomain / custom domain) — what the SPA asks first when the HTML shell carries the folio-public-site marker.
-  app.get('/api/public/site', async (request): Promise<PublicSiteInfo> => {
+  app.get('/api/public/site', clusterRoute({ kind: 'site' }, 'public', { pgFastPath: 'site-meta' }), async (request): Promise<PublicSiteInfo> => {
     const site = await resolvePublicSiteByHost(request.hostname);
     if (!site) throw notFound('a public site');
     return buildPublicSiteInfo(site, 'host', requestOrigin(request));
   });
 
-  app.get('/api/public/spaces/:slug', async (request): Promise<PublicSiteInfo> => {
+  app.get('/api/public/spaces/:slug', publicPgMetaRoute, async (request): Promise<PublicSiteInfo> => {
     const site = await requirePublicSpace(request);
     return buildPublicSiteInfo(site, 'path', requestOrigin(request));
   });
 
-  app.get('/api/public/spaces/:slug/tree', async (request): Promise<{ tree: TreeNode[] }> => {
+  app.get('/api/public/spaces/:slug/tree', publicPgMetaRoute, async (request): Promise<{ tree: TreeNode[] }> => {
     const site = await requirePublicSpace(request);
     return { tree: await storage.getTree(site.slug, await publicReadablePageIds(site.slug)) };
   });
 
-  app.get('/api/public/spaces/:slug/pages/:id', async (request): Promise<PublicPagePayload> => {
+  app.get('/api/public/spaces/:slug/pages/:id', publicOwnerRoute, async (request): Promise<PublicPagePayload> => {
     const site = await requirePublicSpace(request);
     // An id that no longer exists but meant a page that does (storage.findMovedPage) answers with THAT page: the
     // payload's own id differs from the one asked for, which tells the site to move the address bar to it.
@@ -109,7 +116,7 @@ export function registerPublicSiteRoutes(app: FastifyInstance): void {
   });
 
   // Wave 2 (Obsidian): an embedded note (`![[Note#Heading]]`) of a public page - the whole page, a heading section or a ^block (server/embed.ts).
-  app.get('/api/public/spaces/:slug/pages/:id/embed', async (request): Promise<EmbedPayload> => {
+  app.get('/api/public/spaces/:slug/pages/:id/embed', publicOwnerRoute, async (request): Promise<EmbedPayload> => {
     const site = await requirePublicSpace(request);
     const entry = await requirePublicPage(request, site);
     parseEmbedDepth(queryString(request.query, 'depth'));
@@ -117,21 +124,21 @@ export function registerPublicSiteRoutes(app: FastifyInstance): void {
   });
 
   // Wave 2: the typed links of a public page, for its wikilinks. The SQL ACL (accessSql.ts) reads a target outside the public set as unresolved; nothing but `links` leaves.
-  app.get('/api/public/spaces/:slug/pages/:id/links', async (request): Promise<PublicPageLinks> => {
+  app.get('/api/public/spaces/:slug/pages/:id/links', publicPgMetaRoute, async (request): Promise<PublicPageLinks> => {
     const site = await requirePublicSpace(request);
     const entry = await requirePublicPage(request, site);
     return { links: await getPageLinks(entry.id, { kind: 'public', space: site.slug }) };
   });
 
   // Relative .md links inside a page: space-relative path -> page id.
-  app.get('/api/public/spaces/:slug/resolve', async (request): Promise<{ id: string }> => {
+  app.get('/api/public/spaces/:slug/resolve', publicPgMetaRoute, async (request): Promise<{ id: string }> => {
     const site = await requirePublicSpace(request);
     const resolved = await storage.resolve(site.slug, queryString(request.query, 'path'));
     if (!(await isPublicPage({ id: resolved.id, space: site.slug, relPath: resolved.path }))) throw notFound('page');
     return { id: resolved.id };
   });
 
-  app.get('/api/public/spaces/:slug/search', async (request): Promise<{ hits: SearchHit[] }> => {
+  app.get('/api/public/spaces/:slug/search', publicPgMetaRoute, async (request): Promise<{ hits: SearchHit[] }> => {
     const site = await requirePublicSpace(request);
     const q = queryString(request.query, 'q').trim().slice(0, MAX_PUBLIC_QUERY_LENGTH);
     return { hits: q ? await searchPublicSpace(q, site.slug) : [] };
@@ -141,21 +148,35 @@ export function registerPublicSiteRoutes(app: FastifyInstance): void {
   registerPublicSiteExportRoutes(app);
 
   // The site's own stylesheet, `.folio/site.css` sanitized (shared/siteCss.ts): 404 when the space has none.
-  app.get('/api/public/spaces/:slug/site.css', async (request, reply) => {
+  app.get('/api/public/spaces/:slug/site.css', publicOwnerRoute, async (request, reply) => {
     const site = await requirePublicSpace(request);
-    const css = await readSiteCss(site.slug);
-    if (!css || !css.css.trim()) throw notFound('site.css');
-    const etag = `"${css.etag}"`;
+    let cssText: string | null = null;
+    let cssEtag: string | null = null;
+    if (cluster.clusterConfig()?.mode === 'active-active') {
+      const meta = await getPublicSiteMeta(site.slug);
+      if (meta?.css && meta.css.trim()) {
+        cssText = meta.css;
+        cssEtag = meta.cssEtag || createHash('sha1').update(meta.css).digest('hex');
+      }
+    } else {
+      const css = await readSiteCss(site.slug);
+      if (css && css.css.trim()) {
+        cssText = css.css;
+        cssEtag = css.etag;
+      }
+    }
+    if (!cssText || !cssEtag) throw notFound('site.css');
+    const etag = `"${cssEtag}"`;
     reply.header('Content-Type', 'text/css; charset=utf-8');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('ETag', etag);
     reply.header('Cache-Control', 'public, max-age=300');
     if (request.headers['if-none-match'] === etag) return reply.status(304).send();
-    return reply.send(css.css);
+    return reply.send(cssText);
   });
 
   // A file of `.folio/assets/` (logo, favicon, og image, fonts): images inline (SVG sandboxed), fonts as font/*.
-  app.get('/api/public/spaces/:slug/site-assets/:name', async (request, reply) => {
+  app.get('/api/public/spaces/:slug/site-assets/:name', publicOwnerRoute, async (request, reply) => {
     const site = await requirePublicSpace(request);
     const { name } = request.params as { name: string };
     const asset = await readAsset(site.slug, name);
@@ -213,13 +234,14 @@ export async function updatePublicSettings(actor: User, space: string, input: Sp
 
 /** Cookie session only (a PAT never administers access - same rule as every route in access/routes.ts). */
 export function registerPublicSiteAdminRoutes(app: FastifyInstance): void {
-  app.get('/api/spaces/:space/public-settings', async (request) => {
+  const spaceAdminRoute = clusterRoute({ kind: 'param', name: 'space' }, 'space-admin', true);
+  app.get('/api/spaces/:space/public-settings', spaceAdminRoute, async (request) => {
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
     return getPublicSettings(request.authUser!, space, requestOrigin(request));
   });
 
-  app.put('/api/spaces/:space/public-settings', async (request) => {
+  app.put('/api/spaces/:space/public-settings', spaceAdminRoute, async (request) => {
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
     const { space } = request.params as { space: string };

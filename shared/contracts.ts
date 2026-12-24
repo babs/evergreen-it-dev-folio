@@ -960,8 +960,10 @@ export interface CanvasConvertResult {
 /**
  * 3 (16.10.2026): Folio's own app URLs (`/s/<space>/p/<id>`, the space home, absolute on PUBLIC_URL's host, bare
  * pasted ones) are page links, across spaces too — every document is parsed again once.
+ * 4: migration 085 adds nullable `pages_index.seo_*` (`seo_unlisted`, `seo_title`, `seo_description`, `seo_image`)
+ * and `spaces.public_site_meta` for disk-free public SEO reads (fail-closed while `NULL`); every space rescans once.
  */
-export const INDEX_META_VERSION = 3;
+export const INDEX_META_VERSION = 4;
 
 // ---------- Obsidian brief, wave 3 (14.10.2026) — the orchestrator's contract ----------
 // Owner's decisions (14.10.2026): (1) files of a space (assets/, attachments, any

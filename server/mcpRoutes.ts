@@ -14,26 +14,37 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { ApiTokenScope, User } from '../shared/contracts.js';
 import * as authStore from './auth/store.js';
 import * as session from './auth/session.js';
+import { clusterConfig } from './cluster/index.js';
+import { isExternalJwtLiveInPg } from './cluster/internalRpc.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { isDemoMode } from './demo.js';
 import {
   DEMO_MCP_MAX_BODY_BYTES,
+  MCP_MAX_BODY_BYTES,
   checkDemoMcpAnonymousRate,
   checkDemoMcpRate,
   checkDemoMcpWrites,
   inspectMcpBody,
   type DemoLimitResult,
 } from './demoLimits.js';
+export { MCP_MAX_BODY_BYTES };
 import { MCP_WRITE_TOOL_NAMES, buildFolioMcpServer } from './mcp.js';
 import { isMcpJwtEnabled, resolveExternalMcpJwt } from './mcpJwt.js';
 import * as oauthStore from './oauth/store.js';
 import { issuerFor, mcpResourceFor, protectedResourceMetadataUrl } from './oauth/routes.js';
 import { requestOrigin } from './publicUrl.js';
 
+export type McpAuthContext =
+  | { authKind: 'pat'; tokenId: string }
+  | { authKind: 'oauth'; grantId: string; tokenHash: string }
+  | { authKind: 'external-jwt'; tokenId: string; exp: number };
+
 export interface McpAuth {
   user: User;
   scopes: ApiTokenScope[];
   /** PAT id, OAuth grant id, or deterministic external-JWT token id. */
   tokenId: string;
+  authContext: McpAuthContext;
 }
 
 export type McpAuthOutcome =
@@ -57,17 +68,40 @@ export async function resolveMcpAuthOutcome(request: FastifyRequest): Promise<Mc
     const user = await authStore.findUserById(access.userId);
     if (!user || user.disabled || session.isSystemUser(user)) return { status: 'unauthenticated' };
     oauthStore.touchGrantLastUsed(access.grantId);
-    return { status: 'ok', auth: { user, scopes: access.scopes, tokenId: access.grantId } };
+    return {
+      status: 'ok',
+      auth: {
+        user,
+        scopes: access.scopes,
+        tokenId: access.grantId,
+        authContext: { authKind: 'oauth', grantId: access.grantId, tokenHash: access.tokenHash },
+      },
+    };
   }
 
   if (token.startsWith(session.PAT_PREFIX)) {
     const resolved = await session.resolvePatOnly(request);
     if (!resolved) return { status: 'unauthenticated' };
-    return { status: 'ok', auth: { user: resolved.user, scopes: resolved.tokenScopes ?? [], tokenId: resolved.tokenId! } };
+    return {
+      status: 'ok',
+      auth: {
+        user: resolved.user,
+        scopes: resolved.tokenScopes ?? [],
+        tokenId: resolved.tokenId!,
+        authContext: { authKind: 'pat', tokenId: resolved.tokenId! },
+      },
+    };
   }
 
   if (isMcpJwtEnabled()) {
-    return resolveExternalMcpJwt(token, { log: request.log });
+    const outcome = await resolveExternalMcpJwt(token, { log: request.log });
+    // In active-active mode, enforce PG clock strictly at admission too so inter-pod clock skew never admits an expired JWT.
+    if (outcome.status === 'ok' && clusterConfig()?.mode === 'active-active' && outcome.auth.authContext.authKind === 'external-jwt') {
+      if (!(await isExternalJwtLiveInPg(outcome.auth.authContext.exp))) {
+        return { status: 'unauthenticated' };
+      }
+    }
+    return outcome;
   }
 
   return { status: 'unauthenticated' };
@@ -88,7 +122,7 @@ function sendUnauthorized(request: FastifyRequest, reply: FastifyReply, message:
  * disabled get 403 (and IdP/JWKS outages get 503) WITHOUT WWW-Authenticate so an upstream
  * OAuth proxy or MCP client does not loop on re-authentication.
  */
-function sendAuthFailure(request: FastifyRequest, reply: FastifyReply, outcome: Exclude<McpAuthOutcome, { status: 'ok' }>, unauthMessage: string): void {
+async function sendAuthFailure(request: FastifyRequest, reply: FastifyReply, outcome: Exclude<McpAuthOutcome, { status: 'ok' }>, unauthMessage: string): Promise<void> {
   if (outcome.status === 'forbidden') {
     reply.status(403).send({ jsonrpc: '2.0', error: { code: -32001, message: outcome.message }, id: null });
     return;
@@ -97,7 +131,7 @@ function sendAuthFailure(request: FastifyRequest, reply: FastifyReply, outcome: 
     reply.header('Retry-After', '5').status(503).send({ jsonrpc: '2.0', error: { code: -32000, message: outcome.message }, id: null });
     return;
   }
-  const anon = checkDemoMcpAnonymousRate(request.ip);
+  const anon = await checkDemoMcpAnonymousRate(request.ip);
   if (anon.limited) {
     sendLimited(reply, 429, rateMessage('too many requests', anon), null, anon.retryAfterSeconds);
     return;
@@ -115,9 +149,6 @@ function rateMessage(what: string, r: DemoLimitResult): string {
   return `Rate limit reached in the public demo (${what}). Retry in ${r.retryAfterSeconds} s.`;
 }
 
-/** Largest /mcp body outside the demo (was 1 MB): room for publish_artifact with its data inlined. Bigger bundles go through the web upload (50 MB). */
-const MCP_MAX_BODY_BYTES = 25 * 1024 * 1024;
-
 export function registerMcpRoutes(app: FastifyInstance): void {
   // Public demo: refuse an oversized body from its Content-Length before it is read (the route's own bodyLimit covers chunked uploads).
   const refuseOversizedInDemo = async (request: FastifyRequest, reply: FastifyReply) => {
@@ -131,24 +162,28 @@ export function registerMcpRoutes(app: FastifyInstance): void {
 
   // publish_artifact carries a whole page (an artifact with its data inlined), so the cap is the artifact limit
   // outside the demo; the demo keeps its 1 MB (chunked bodies included).
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
   const bodyLimit = isDemoMode() ? DEMO_MCP_MAX_BODY_BYTES : MCP_MAX_BODY_BYTES;
-  app.post('/mcp', { bodyLimit, onRequest: refuseOversizedInDemo }, async (request, reply) => {
+  app.post('/mcp', { bodyLimit, onRequest: refuseOversizedInDemo, ...noneRoute }, async (request, reply) => {
     const outcome = await resolveMcpAuthOutcome(request);
     if (outcome.status !== 'ok') {
-      sendAuthFailure(request, reply, outcome, 'authentication required: Authorization: Bearer <folio_pat_… or OAuth access token>');
+      await sendAuthFailure(request, reply, outcome, 'authentication required: Authorization: Bearer <folio_pat_… or OAuth access token>');
       return;
     }
     const { auth } = outcome;
     if (isDemoMode()) {
       const body = inspectMcpBody(request.body, MCP_WRITE_TOOL_NAMES);
-      const rate = checkDemoMcpRate(auth.user.id, request.ip);
+      const rate = await checkDemoMcpRate(auth.user.id, request.ip);
       if (rate.limited) return sendLimited(reply, 429, rateMessage('requests per minute', rate), body.id, rate.retryAfterSeconds);
       if (body.oversizedWrite) return sendLimited(reply, 413, 'A write in the public demo may carry at most 200 KB of content.', body.id);
-      const writes = checkDemoMcpWrites(request.ip, body.writeCalls);
+      const writes = await checkDemoMcpWrites(request.ip, body.writeCalls);
       if (writes.limited) return sendLimited(reply, 429, rateMessage('writes per hour', writes), body.id, writes.retryAfterSeconds);
     }
     reply.hijack();
-    const server = buildFolioMcpServer({ user: auth.user, scopes: auth.scopes, tokenId: auth.tokenId }, { origin: requestOrigin(request) });
+    const server = buildFolioMcpServer(
+      { user: auth.user, scopes: auth.scopes, tokenId: auth.tokenId, authContext: auth.authContext },
+      { origin: requestOrigin(request) },
+    );
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     try {
       await server.connect(transport);
@@ -168,14 +203,14 @@ export function registerMcpRoutes(app: FastifyInstance): void {
   // Stateless mode has no session to stream (GET) or terminate (DELETE) — same
   // 405 the SDK's own stateless example returns for both.
   for (const method of ['get', 'delete'] as const) {
-    app[method]('/mcp', async (request, reply) => {
+    app[method]('/mcp', noneRoute, async (request, reply) => {
       const outcome = await resolveMcpAuthOutcome(request);
       if (outcome.status !== 'ok') {
-        sendAuthFailure(request, reply, outcome, 'authentication required');
+        await sendAuthFailure(request, reply, outcome, 'authentication required');
         return;
       }
       const { auth } = outcome;
-      const rate = checkDemoMcpRate(auth.user.id, request.ip);
+      const rate = await checkDemoMcpRate(auth.user.id, request.ip);
       if (rate.limited) return sendLimited(reply, 429, rateMessage('requests per minute', rate), null, rate.retryAfterSeconds);
       reply.status(405).send({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null });
     });

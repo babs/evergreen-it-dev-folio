@@ -15,9 +15,7 @@ const ALLOWLIST: Array<{ file: string; why: string; only?: RegExp }> = [
   { file: 'cluster/lateWrite.ts', why: 'the late-write protocol: every raw call is inside a fenced, recorded mutation' },
   { file: 'gitLocks.ts', why: '.git internals only (stale lock quarantine and the volume clock probe)' },
   { file: 'git.ts', why: 'git internals and .git/folio-held parking, owned by git operations' },
-  { file: 'trash/service.ts', why: 'restore paths belong to Stage 1 item 8 (pending); scans adopt restored files' },
-  { file: 'trash/restoring.ts', why: 'the moves of an interrupted restore, split out of trash/service.ts: same reason' },
-  { file: 'artifact/bundle.ts', why: 'temp staging directory and orphan temp cleanup only; the swap is replaceRepoDir' },
+  { file: 'trash/service.ts', why: 'purge of data/.trash only; the moves of a restore use spaceFs', only: /fs\.rm\((?:sibling|main), / },
   { file: 'storage.ts', why: 'legacy data/spaces migration at boot, and cleanup of a space whose creation failed', only: /fs\.rename\(from, to\)|fs\.rm\(repoDir\(slug\)/ },
   { file: 'gitCredentials.ts', why: 'data/system (tokens, askpass), never a space repository' },
   { file: 'assistant/codexHome.ts', why: 'Codex run directories outside data/repos' },
@@ -84,6 +82,12 @@ export function findViolations(): string[] {
 describe('repo write guard (AC8)', () => {
   it('no raw repo mutation outside the allowlist', () => {
     expect(findViolations()).toEqual([]);
+  });
+
+  it('every move of a trash item asks for the item lock right before the rename', () => {
+    const moves = ['service.ts', 'restoring.ts'].flatMap((file) => fs.readFileSync(path.join(SERVER, 'trash', file), 'utf8').split('\n').filter((line) => /spaceFs\.rename\(/.test(line)));
+    expect(moves).toHaveLength(8);
+    expect(moves.filter((line) => !line.includes('{ assertLock: lock.assertHeld }'))).toEqual([]);
   });
 
   it('the guard itself catches every raw mutation shape (named, aliased, multi-import, sync, dynamic)', () => {

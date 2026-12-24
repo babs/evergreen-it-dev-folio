@@ -18,6 +18,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as http from 'node:http';
 import * as zlib from 'node:zlib';
 import type { AddressInfo } from 'node:net';
+import { configureCluster } from './cluster/index.js';
+import type { ClusterConfig } from './cluster/config.js';
 import { setUpTestSchema, deleteTestSpace } from './db/testSchema.js';
 import * as storage from './storage.js';
 import * as authStore from './auth/store.js';
@@ -1228,10 +1230,10 @@ describe('confluenceWhiteboard: end-to-end through the normal import job (real P
   });
 
   /** Polls `check` until it returns true or `timeoutMs` elapses. */
-  async function pollUntil(check: () => boolean, timeoutMs = 15_000): Promise<void> {
+  async function pollUntil(check: () => boolean | Promise<boolean>, timeoutMs = 15_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (check()) return;
+      if (await check()) return;
       await new Promise((r) => setTimeout(r, 100));
     }
     throw new Error(`pollUntil: condition not met within ${timeoutMs}ms`);
@@ -1253,13 +1255,17 @@ describe('confluenceWhiteboard: end-to-end through the normal import job (real P
         targetSpace: resolved.slug,
       };
       const job = startImportJob(source, user.id, { name: user.name, email: user.email });
-      await pollUntil(() => getJob(job.id)?.status === 'done' || getJob(job.id)?.status === 'error');
-      expect(getJob(job.id)?.error).toBeNull();
-      expect(getJob(job.id)?.total).toBe(1);
-      expect(getJob(job.id)?.done).toBe(1);
+      await pollUntil(async () => {
+        const cur = await getJob(job.id);
+        return cur?.status === 'done' || cur?.status === 'error';
+      });
+      const finished = await getJob(job.id);
+      expect(finished?.error).toBeNull();
+      expect(finished?.total).toBe(1);
+      expect(finished?.done).toBe(1);
       // pending contract additions -- see the round-24 report
-      expect((getJob(job.id) as unknown as { boards: number }).boards).toBe(1);
-      expect((getJob(job.id) as unknown as { warnings: string[] }).warnings.join(' ')).toContain('unicorn-xyz');
+      expect((finished as unknown as { boards: number }).boards).toBe(1);
+      expect((finished as unknown as { warnings: string[] }).warnings.join(' ')).toContain('unicorn-xyz');
 
       const boards = (await storage.listEntries(resolved.slug)).filter((e) => e.kind === 'board');
       expect(boards.length).toBe(1);
@@ -1276,8 +1282,11 @@ describe('confluenceWhiteboard: end-to-end through the normal import job (real P
       // be REUSED -- a fresh ulid here is a unique-constraint violation on the
       // next scan, exactly the bug the page importer already guards against.
       const job2 = startImportJob(source, user.id, { name: user.name, email: user.email });
-      await pollUntil(() => getJob(job2.id)?.status === 'done' || getJob(job2.id)?.status === 'error');
-      expect(getJob(job2.id)?.error).toBeNull();
+      await pollUntil(async () => {
+        const cur = await getJob(job2.id);
+        return cur?.status === 'done' || cur?.status === 'error';
+      });
+      expect((await getJob(job2.id))?.error).toBeNull();
       const boardsAfter = (await storage.listEntries(resolved.slug)).filter((e) => e.kind === 'board');
       expect(boardsAfter.length).toBe(1);
       expect(boardsAfter[0].id).toBe(board.id);
@@ -1305,8 +1314,11 @@ describe('confluenceWhiteboard: end-to-end through the normal import job (real P
         user.id,
         { name: user.name, email: user.email },
       );
-      await pollUntil(() => getJob(job.id)?.status === 'done' || getJob(job.id)?.status === 'error');
-      expect(getJob(job.id)?.error).toBeNull();
+      await pollUntil(async () => {
+        const cur = await getJob(job.id);
+        return cur?.status === 'done' || cur?.status === 'error';
+      });
+      expect((await getJob(job.id))?.error).toBeNull();
       const boards = (await storage.listEntries(resolved.slug)).filter((e) => e.kind === 'board');
       expect(boards.map((b) => b.relPath)).toEqual(['docs/boards/process-diagram.excalidraw.svg']);
     } finally {
@@ -1339,8 +1351,8 @@ describe('confluenceWhiteboard: end-to-end through the normal import job (real P
         user.id,
         { name: user.name, email: user.email },
       );
-      await pollUntil(() => getJob(job.id)?.status === 'error');
-      const error = getJob(job.id)?.error ?? '';
+      await pollUntil(async () => (await getJob(job.id))?.status === 'error');
+      const error = (await getJob(job.id))?.error ?? '';
       expect(error).toContain('403');
       expect(error).not.toContain('super-secret-token');
     } finally {
@@ -1370,5 +1382,75 @@ describe('resolveLinkLabel (companion to resolveLink)', () => {
     });
     const map = byId(rewritten.scene);
     expect(map.get('sl-1')!.text).toContain('example.atlassian.net');
+  });
+});
+
+describe('fetchWhiteboard SSRF guard (010-AC3)', () => {
+  const clusterCfg = (overrides: Partial<ClusterConfig> = {}): ClusterConfig => ({
+    mode: 'active-active',
+    leaseTtlMs: 10_000,
+    renewIntervalMs: 3_000,
+    leaseMarginMs: 1_500,
+    handoverTimeoutMs: 25_000,
+    mountCheck: 'off',
+    codeVersion: '0.0.0-test',
+    secretFingerprint: 'a'.repeat(64),
+    internalPort: 4872,
+    internalBind: '0.0.0.0',
+    advertiseAddr: '10.0.0.1:4872',
+    mtls: null,
+    publicUrl: 'https://folio.example.com',
+    trustProxyCidrs: ['10.0.0.0/8'],
+    internalAllowlist: [],
+    allowGitSsh: false,
+    trustOperatorProxyDns: false,
+    pdfMaxConcurrent: 2,
+    ...overrides,
+  });
+
+  it('blocks metadata and non-allowlisted loopback / cluster internal port in cluster mode', async () => {
+    const listed = process.env.FOLIO_CONFLUENCE_PRIVATE_HOSTS;
+    process.env.FOLIO_CONFLUENCE_PRIVATE_HOSTS = '';
+    let hits = 0;
+    const server = http.createServer((_req, res) => {
+      hits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: '99', title: 'Should not reach' }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // Metadata blocked even in off mode.
+      configureCluster(null);
+      await expect(
+        fetchWhiteboard(
+          { siteBase: 'http://169.254.169.254', hostname: '169.254.169.254', whiteboardId: '1', sourceUrl: 'http://169.254.169.254/wiki/whiteboard/1' },
+          'Basic dGVzdA==',
+        ),
+      ).rejects.toThrow(/metadata/);
+
+      const loopbackTarget = { siteBase: base, hostname: '127.0.0.1', whiteboardId: '99', sourceUrl: `${base}/wiki/whiteboard/99` };
+
+      // Cluster mode without allowlist blocks loopback without hitting the mock server.
+      configureCluster(clusterCfg({ internalAllowlist: [] }));
+      await expect(fetchWhiteboard(loopbackTarget, 'Basic dGVzdA==')).rejects.toThrow(/private|local/);
+      expect(hits).toBe(0);
+
+      // Cluster internal port remains blocked even when 127.0.0.1 is allowlisted.
+      configureCluster(clusterCfg({ internalPort: port, internalAllowlist: ['127.0.0.1'] }));
+      await expect(fetchWhiteboard(loopbackTarget, 'Basic dGVzdA==')).rejects.toThrow(/internal port/);
+      expect(hits).toBe(0);
+
+      // The host list of the Confluence import opens it no more than the cluster allowlist does.
+      process.env.FOLIO_CONFLUENCE_PRIVATE_HOSTS = '127.0.0.1';
+      await expect(fetchWhiteboard(loopbackTarget, 'Basic dGVzdA==')).rejects.toThrow(/internal port/);
+      expect(hits).toBe(0);
+    } finally {
+      process.env.FOLIO_CONFLUENCE_PRIVATE_HOSTS = listed;
+      configureCluster(null);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -42,10 +42,11 @@ import {
   type User,
 } from '../../shared/contracts.js';
 import * as authStore from '../auth/store.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { assertNotDemo } from '../demo.js';
 import { conflict, HttpError, notFound } from '../errors.js';
 import { getPublicSpace, isPublicPage, type PublicSpace } from '../publicSites.js';
-import { rateLimited, retryAfterSeconds } from '../rateLimit.js';
+import { checkClusterRateLimit } from '../rateLimit.js';
 import * as storage from '../storage.js';
 import { parseBody, queryString } from '../validate.js';
 import { cursorRuntimeAvailable } from './cursorRuntime.js';
@@ -123,19 +124,15 @@ async function guestOwnsRun(run: { userId: string; conversationId: string }, spa
  * not also eat into the whole site's budget. True (after sending the 429 with
  * Retry-After) when the request must stop here.
  */
-function runStartThrottled(request: FastifyRequest, reply: FastifyReply, space: string): boolean {
-  let bucket: string;
-  let key: string;
-  if (rateLimited(IP_BUCKET, request.ip, publicRunsPerIpPerHour(), HOUR_MS)) {
-    [bucket, key] = [IP_BUCKET, request.ip];
-  } else if (rateLimited(SPACE_BUCKET, space, publicRunsPerSpacePerHour(), HOUR_MS)) {
-    [bucket, key] = [SPACE_BUCKET, space];
-  } else {
-    return false;
+async function runStartThrottled(request: FastifyRequest, reply: FastifyReply, space: string): Promise<boolean> {
+  let result = await checkClusterRateLimit(IP_BUCKET, request.ip, publicRunsPerIpPerHour(), HOUR_MS);
+  if (!result.limited) {
+    result = await checkClusterRateLimit(SPACE_BUCKET, space, publicRunsPerSpacePerHour(), HOUR_MS);
   }
+  if (!result.limited) return false;
   void reply
     .status(429)
-    .header('Retry-After', String(retryAfterSeconds(bucket, key, HOUR_MS)))
+    .header('Retry-After', String(result.retryAfterSeconds))
     .send({ error: 'too many questions, try again later' });
   return true;
 }
@@ -150,11 +147,12 @@ async function publicPageIdOrNull(pageId: string | undefined, space: string): Pr
 }
 
 export function registerPublicAssistantRoutes(app: FastifyInstance): void {
-  app.post('/api/public/spaces/:slug/assistant/runs', async (request, reply): Promise<PublicAssistantRunStarted | FastifyReply> => {
+  const publicRunRoute = clusterRoute({ kind: 'run', param: 'runId' }, 'public');
+  app.post('/api/public/spaces/:slug/assistant/runs', clusterRoute({ kind: 'param', name: 'slug' }, 'public'), async (request, reply): Promise<PublicAssistantRunStarted | FastifyReply> => {
     assertNotDemo('The AI assistant');
     const site = await requireAssistantSite(request);
     // Limits before any real work (key decryption, conversation rows, the provider).
-    if (runStartThrottled(request, reply, site.slug)) return reply;
+    if (await runStartThrottled(request, reply, site.slug)) return reply;
     const body = parseBody(publicAssistantRunBodySchema, request.body);
 
     const visitor = await requirePublicVisitor();
@@ -198,7 +196,7 @@ export function registerPublicAssistantRoutes(app: FastifyInstance): void {
     return { runId, conversationId, guestToken };
   });
 
-  app.get('/api/public/spaces/:slug/assistant/runs/:runId/events', async (request, reply) => {
+  app.get('/api/public/spaces/:slug/assistant/runs/:runId/events', publicRunRoute, async (request, reply) => {
     assertNotDemo('The AI assistant');
     const site = await requireAssistantSite(request);
     const { runId } = request.params as { runId: string };
@@ -208,7 +206,7 @@ export function registerPublicAssistantRoutes(app: FastifyInstance): void {
     await streamRunEvents(request, reply, runId, since, (run) => guestOwnsRun(run, site.slug, guestToken), { hideProviderDetail: true });
   });
 
-  app.post('/api/public/spaces/:slug/assistant/runs/:runId/stop', async (request, reply) => {
+  app.post('/api/public/spaces/:slug/assistant/runs/:runId/stop', publicRunRoute, async (request, reply) => {
     assertNotDemo('The AI assistant');
     const site = await requireAssistantSite(request);
     const { runId } = request.params as { runId: string };
@@ -220,7 +218,7 @@ export function registerPublicAssistantRoutes(app: FastifyInstance): void {
     return { stopped: true };
   });
 
-  app.get('/api/public/spaces/:slug/assistant/conversations/:id', async (request): Promise<PublicAssistantConversation> => {
+  app.get('/api/public/spaces/:slug/assistant/conversations/:id', clusterRoute({ kind: 'none' }, 'none'), async (request): Promise<PublicAssistantConversation> => {
     assertNotDemo('The AI assistant');
     const site = await requireAssistantSite(request);
     const { id } = request.params as { id: string };

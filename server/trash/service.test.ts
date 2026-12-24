@@ -233,6 +233,35 @@ describe('trash service (trash round, real fs + real PG)', () => {
     expect(after.find((e) => e.relPath === child2.path)?.id).toBe(child2.id);
   });
 
+  it('folder: a PDF below it keeps its id when the folder comes back under another name', async () => {
+    const sp = await makeSpace('folder-pdf');
+    const spaceRoot = storage.getSpaceDir(sp.slug);
+    await fs.mkdir(path.join(spaceRoot, 'notes'), { recursive: true });
+    await fs.writeFile(path.join(spaceRoot, 'notes', 'index.md'), '# Notes\n', 'utf8');
+    await fs.writeFile(path.join(spaceRoot, 'notes', 'paper.pdf'), '%PDF-1.4\n');
+    await storage.scanSpace(sp.slug);
+    const at = async (relPath: string) => (await storage.listEntries(sp.slug)).find((e) => e.relPath === relPath)?.id;
+    const [index, pdf] = [await at('notes/index.md'), await at('notes/paper.pdf')];
+    await storage.deletePage(index!, admin.id, allowDelete);
+    await fs.mkdir(path.join(spaceRoot, 'notes'));
+    expect(await restoreTrashItem(admin, (await rowForPage(index!))!.id, false)).toMatchObject({ restoredPath: 'notes-restored', pageId: index });
+    expect(pdf).toBeDefined();
+    expect(await at('notes-restored/paper.pdf')).toBe(pdf);
+  });
+
+  it('space: a PDF keeps an id that does not come from its path', async () => {
+    const sp = await makeSpace('space-pdf');
+    const file = path.join(storage.getSpaceDir(sp.slug), 'paper.pdf');
+    await fs.writeFile(file, '%PDF-1.4\n');
+    await storage.claimPageId(file, `${RUN}-uploaded-pdf`);
+    await storage.scanSpace(sp.slug);
+    expect((await storage.getEntry(`${RUN}-uploaded-pdf`))?.relPath).toBe('paper.pdf');
+    await storage.deleteSpace(sp.slug, admin.id);
+    const row = (await query<{ id: string }>(`SELECT id FROM trash_items WHERE space_slug = $1 AND kind = 'space'`, [sp.slug]))[0]!;
+    await restoreTrashItem(admin, row.id, false);
+    expect((await storage.getEntry(`${RUN}-uploaded-pdf`))?.relPath).toBe('paper.pdf');
+  });
+
   // -----------------------------------------------------------------------
   // whole space (snapshot -> memberships return)
   // -----------------------------------------------------------------------
@@ -723,54 +752,71 @@ describe('trash service (trash round, real fs + real PG)', () => {
         spy.mockRestore();
       }
     }
-    const isCompensation = (text: string) => text.startsWith('DELETE FROM spaces WHERE slug');
+    const isCleanupVerify = (text: string) => text.includes('SELECT creating, creating_pod_id FROM spaces WHERE slug = $1');
+    const isPublishUpdate = (text: string) => text.includes('SET creating = false');
 
-    it('the compensating delete fails: the row, its directory and its token stay', async () => {
+    it('the cleanup verification fails: the row, its directory and its token stay', async () => {
       const name = `${RUN} compensation fails`;
       const slug = translitSlug(name);
       createdSlugs.add(slug);
       const repoUrl = await bareRepo('compensation-fails');
-      await withQueryHook(
-        isCompensation,
-        async () => {
-          throw new Error('database unreachable');
-        },
-        () => expect(storage.createSpaceFromRepo({ name, repoUrl, branch: 'main', rootPath: '', createdBy: null, token: 'live-secret', onProgress: failScan })).rejects.toThrow('scan failed'),
-      );
-      expect(await storage.spaceExists(slug)).toBe(true);
+      const realPoolQueryOne = pool.poolQueryOne;
+      const readSpy = vi.spyOn(pool, 'poolQueryOne').mockImplementation((async (text: string, params?: unknown[]) => {
+        if (isCleanupVerify(text) && params?.[0] === slug) throw new Error('database unreachable');
+        return realPoolQueryOne(text, params);
+      }) as typeof pool.poolQueryOne);
+      try {
+        await expect(
+          storage.createSpaceFromRepo({ name, repoUrl, branch: 'main', rootPath: '', createdBy: null, token: 'live-secret', onProgress: failScan }),
+        ).rejects.toThrow('scan failed');
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(await queryOne('SELECT slug FROM spaces WHERE slug = $1', [slug])).toBeDefined();
       expect(await pathExists(path.join(storage.getRepoDir(slug), '.git'))).toBe(true);
       expect(await hasSpaceToken(slug)).toBe(true);
     });
 
-    it('the compensating delete finds no row (the space went to the trash meanwhile): its directory and token stay', async () => {
+    it('the cleanup verification finds no row (the space went to the trash meanwhile): its directory and token stay', async () => {
       const name = `${RUN} compensation no row`;
       const slug = translitSlug(name);
       createdSlugs.add(slug);
       const repoUrl = await bareRepo('compensation-no-row');
-      let compensationRows: unknown[] | undefined;
-      await withQueryHook(
-        isCompensation,
-        async (real) => {
+      const realPoolQueryOne = pool.poolQueryOne;
+      let verifiedRow: unknown = 'unset';
+      const readSpy = vi.spyOn(pool, 'poolQueryOne').mockImplementation((async (text: string, params?: unknown[]) => {
+        if (isCleanupVerify(text) && params?.[0] === slug) {
           await realQuery('DELETE FROM spaces WHERE slug = $1', [slug]);
-          compensationRows = await real();
-          return compensationRows;
-        },
-        () => expect(storage.createSpaceFromRepo({ name, repoUrl, branch: 'main', rootPath: '', createdBy: null, token: 'kept-secret', onProgress: failScan })).rejects.toThrow('scan failed'),
-      );
-      expect(compensationRows).toEqual([]);
+          verifiedRow = await realPoolQueryOne(text, params);
+          return verifiedRow;
+        }
+        return realPoolQueryOne(text, params);
+      }) as typeof pool.poolQueryOne);
+      try {
+        await expect(
+          storage.createSpaceFromRepo({ name, repoUrl, branch: 'main', rootPath: '', createdBy: null, token: 'kept-secret', onProgress: failScan }),
+        ).rejects.toThrow('scan failed');
+      } finally {
+        readSpy.mockRestore();
+      }
+      expect(verifiedRow).toBeUndefined();
       expect(await pathExists(path.join(storage.getRepoDir(slug), '.git'))).toBe(true);
       expect(await hasSpaceToken(slug)).toBe(true);
     });
 
-    it.each(['createSpace', 'createSpaceFromRepo'] as const)('%s: an insert that commits and then throws keeps the live row, its directory and its token', async (fn) => {
+    it.each(['createSpace', 'createSpaceFromRepo'] as const)('%s: a publish that commits and then throws keeps the live row, its directory and its token', async (fn) => {
       const name = `${RUN} insert committed ${fn}`;
       const slug = translitSlug(name);
       createdSlugs.add(slug);
       const repoUrl = await bareRepo(`insert-committed-${fn}`);
       await withQueryHook(
-        (text) => text.includes('INSERT INTO spaces (slug, name, repo_url, branch, root_path, status, created_by, light_footprint)'),
-        async (real) => {
-          await real();
+        isPublishUpdate,
+        async () => {
+          // Simulate a COMMIT that landed on PostgreSQL before the connection dropped on the wire.
+          await pool.poolQuery(
+            `UPDATE spaces SET creating = false, creating_pod_id = NULL, creating_dir_owned = false, creating_abandoned_at = NULL WHERE slug = $1`,
+            [slug],
+          );
           throw new Error('connection lost');
         },
         () =>
@@ -785,7 +831,7 @@ describe('trash service (trash round, real fs + real PG)', () => {
       if (fn === 'createSpaceFromRepo') expect(await hasSpaceToken(slug)).toBe(true);
     });
 
-    it.each(['createSpace', 'createSpaceFromRepo'] as const)('%s: an insert lost in transit that commits after the re-read keeps the directory and the token', async (fn) => {
+    it.each(['createSpace', 'createSpaceFromRepo'] as const)('%s: a publish lost in transit that commits after cleanup keeps the directory and the token', async (fn) => {
       const name = `${RUN} insert late ${fn}`;
       const slug = translitSlug(name);
       createdSlugs.add(slug);
@@ -796,31 +842,25 @@ describe('trash service (trash round, real fs + real PG)', () => {
         lateCommit = undefined;
         await run?.();
       };
-      const realQueryOne = pool.queryOne;
-      // The re-read sees no row; the insert commits right after it.
-      const readSpy = vi.spyOn(pool, 'queryOne').mockImplementation((async (text: string, params?: unknown[]) => {
-        const row = await realQueryOne(text, params);
-        if (text.includes('FROM spaces WHERE slug = $1) AS exists') && params?.[0] === slug) await commitLate();
-        return row;
-      }) as typeof pool.queryOne);
-      try {
-        await withQueryHook(
-          (text) => text.includes('INSERT INTO spaces (slug, name, repo_url, branch, root_path, status, created_by, light_footprint)'),
-          async (real) => {
-            lateCommit = real;
-            throw new Error('connection lost');
-          },
-          () =>
-            expect(
-              fn === 'createSpace'
-                ? storage.createSpace(name, null)
-                : storage.createSpaceFromRepo({ name, repoUrl, branch: 'main', rootPath: '', createdBy: null, token: 'late-secret' }),
-            ).rejects.toThrow('connection lost'),
-        );
-        await commitLate(); // no re-read ran: the commit lands after the rejection
-      } finally {
-        readSpy.mockRestore();
-      }
+      await withQueryHook(
+        isPublishUpdate,
+        async () => {
+          lateCommit = () =>
+            pool.poolQuery(
+              `UPDATE spaces SET creating = false, creating_pod_id = NULL, creating_dir_owned = false, creating_abandoned_at = NULL WHERE slug = $1`,
+              [slug],
+            );
+          throw new Error('connection lost');
+        },
+        () =>
+          expect(
+            fn === 'createSpace'
+              ? storage.createSpace(name, null)
+              : storage.createSpaceFromRepo({ name, repoUrl, branch: 'main', rootPath: '', createdBy: null, token: 'late-secret' }),
+          ).rejects.toThrow('connection lost'),
+      );
+      // Late COMMIT lands after cleanup already returned: directory and token must still be intact.
+      await commitLate();
       expect(await storage.spaceExists(slug)).toBe(true);
       expect(await pathExists(path.join(storage.getRepoDir(slug), '.git'))).toBe(true);
       if (fn === 'createSpaceFromRepo') expect(await hasSpaceToken(slug)).toBe(true);
@@ -831,12 +871,11 @@ describe('trash service (trash round, real fs + real PG)', () => {
       const slug = translitSlug(name);
       createdSlugs.add(slug);
       const repoUrl = await bareRepo('reread-fails');
-      const realQueryOne = pool.queryOne;
-      const readSpy = vi.spyOn(pool, 'queryOne').mockImplementation((async (text: string, params?: unknown[]) => {
-        if (text.includes('FROM spaces WHERE slug = $1) AS exists') && params?.[0] === slug) throw new Error('database unreachable');
-        return realQueryOne(text, params);
-      }) as typeof pool.queryOne);
-      // The clone fails before any row: the cleanup then cannot tell whether a row exists.
+      const realPoolQueryOne = pool.poolQueryOne;
+      const readSpy = vi.spyOn(pool, 'poolQueryOne').mockImplementation((async (text: string, params?: unknown[]) => {
+        if (isCleanupVerify(text) && params?.[0] === slug) throw new Error('database unreachable');
+        return realPoolQueryOne(text, params);
+      }) as typeof pool.poolQueryOne);
       const cloneSpy = vi.spyOn(git, 'isEmptyRemote').mockImplementationOnce(async () => {
         throw new Error('remote unreachable');
       });
@@ -964,11 +1003,12 @@ describe('trash service (trash round, real fs + real PG)', () => {
     await fs.writeFile(path.join(storage.getRepoDir(slug), 'index.md'), '# Boot\n', 'utf8');
     await setSpaceToken(slug, 'orphan-secret');
 
-    await fs.chmod(credsDir, 0o500); // the credentials file can be read, not rewritten
+    const perSpaceDir = path.join(credsDir, 'git-credentials');
+    await fs.chmod(perSpaceDir, 0o500); // the per-space credential file can be read, not removed
     try {
       expect(await storage.registerReposOnBoot([slug])).toEqual([]);
     } finally {
-      await fs.chmod(credsDir, 0o700);
+      await fs.chmod(perSpaceDir, 0o700);
     }
     expect(await storage.spaceExists(slug)).toBe(false);
     expect(await hasSpaceToken(slug)).toBe(true);
@@ -1046,11 +1086,12 @@ describe('trash service (trash round, real fs + real PG)', () => {
     const slug = translitSlug(name);
     createdSlugs.add(slug);
     await setSpaceToken(slug, 'orphan-secret');
-    await fs.chmod(credsDir, 0o500); // the credentials file can be read, not rewritten
+    const perSpaceDir = path.join(credsDir, 'git-credentials');
+    await fs.chmod(perSpaceDir, 0o500); // the per-space credential file can be read, not removed
     try {
       await expect(storage.createSpace(name, null)).rejects.toThrow();
     } finally {
-      await fs.chmod(credsDir, 0o700);
+      await fs.chmod(perSpaceDir, 0o700);
     }
     expect(await queryOne('SELECT 1 FROM spaces WHERE slug = $1', [slug])).toBeUndefined();
     expect(await pathExists(storage.getRepoDir(slug))).toBe(false);
@@ -1179,11 +1220,12 @@ describe('trash service (trash round, real fs + real PG)', () => {
       const { slug, row } = await deletedWithSlugTaken('reserved token stuck');
       const target = `${slug}-restored`;
       await setSpaceToken(target, 'orphan-secret');
-      await fs.chmod(credsDir, 0o500); // the credentials file can be read, not rewritten
+      const perSpaceDir = path.join(credsDir, 'git-credentials');
+      await fs.chmod(perSpaceDir, 0o500); // the per-space credential file can be read, not removed
       try {
         await expect(restoreTrashItem(admin, row.id, false)).rejects.toThrow();
       } finally {
-        await fs.chmod(credsDir, 0o700);
+        await fs.chmod(perSpaceDir, 0o700);
       }
       expect(await pathExists(storage.getRepoDir(target))).toBe(false);
       expect(await queryOne('SELECT 1 FROM trash_items WHERE id = $1', [row.id])).toBeDefined();

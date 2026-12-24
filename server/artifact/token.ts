@@ -10,9 +10,9 @@
  *
  *   token = base64url(JSON {p: pageId, u: userId | null, e: exp seconds}) "." base64url(mac)
  */
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ARTIFACT_LIMITS } from '../../shared/contracts.js';
-import { loadEnv } from '../env.js';
+import { deriveSecretKey, SECRET_KEY_LABELS } from '../secretCrypto.js';
 
 export interface ArtifactTokenClaims {
   pageId: string;
@@ -22,14 +22,8 @@ export interface ArtifactTokenClaims {
   exp: number;
 }
 
-let cachedKey: { secret: string; key: Buffer } | null = null;
-
 function key(): Buffer {
-  loadEnv();
-  const secret = process.env.FOLIO_SECRET;
-  if (!secret) throw new Error('FOLIO_SECRET is not set');
-  if (cachedKey?.secret !== secret) cachedKey = { secret, key: createHash('sha256').update(`folio-artifact-token:${secret}`, 'utf8').digest() };
-  return cachedKey.key;
+  return deriveSecretKey(SECRET_KEY_LABELS.artifactToken);
 }
 
 export function signArtifactToken(pageId: string, userId: string | null, now = Date.now(), ttlSeconds: number = ARTIFACT_LIMITS.tokenTtlSeconds): string {

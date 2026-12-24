@@ -32,6 +32,7 @@ import { SAML, ValidateInResponseTo, generateServiceProviderMetadata } from '@no
 import type { CacheProvider, Profile } from '@node-saml/node-saml';
 import { query, queryOne } from '../db/pool.js';
 import { recordAudit } from '../audit.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { publicUrlOrOrigin } from '../publicUrl.js';
 import * as store from './store.js';
 import * as session from './session.js';
@@ -452,9 +453,10 @@ async function acsHandler(request: FastifyRequest, reply: FastifyReply, slug: st
 }
 
 export function registerSamlRoutes(app: FastifyInstance): void {
-  app.get('/api/auth/saml/:slug/start', async (request, reply) => startHandler(request, reply, (request.params as { slug: string }).slug));
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/auth/saml/:slug/start', noneRoute, async (request, reply) => startHandler(request, reply, (request.params as { slug: string }).slug));
 
-  app.get('/api/auth/saml/:slug/metadata', async (request, reply) => {
+  app.get('/api/auth/saml/:slug/metadata', noneRoute, async (request, reply) => {
     const provider = await providers.getProviderBySlug((request.params as { slug: string }).slug);
     if (!provider || provider.kind !== 'saml' || !provider.saml) return reply.status(404).send({ error: 'not found' });
     const sp = samlSpFor(provider, requestOrigin(request));
@@ -476,6 +478,6 @@ export function registerSamlRoutes(app: FastifyInstance): void {
         done(err as Error);
       }
     });
-    scope.post('/api/auth/saml/:slug/acs', async (request, reply) => acsHandler(request, reply, (request.params as { slug: string }).slug));
+    scope.post('/api/auth/saml/:slug/acs', noneRoute, async (request, reply) => acsHandler(request, reply, (request.params as { slug: string }).slug));
   });
 }

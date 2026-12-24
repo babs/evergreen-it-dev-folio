@@ -20,8 +20,9 @@
 import path from 'node:path';
 import { matter } from '../shared/frontMatter.js';
 import type { Doc as YDoc } from 'yjs';
-import * as fsp from 'node:fs/promises';
-import { query } from './db/pool.js';
+import * as roles from './access/roles.js';
+import { AGENT_FOLDER, isAgentPath } from './agentPath.js';
+import { query, queryOne } from './db/pool.js';
 import { withGitSpaceLock } from './db/redis.js';
 import * as storageMod from './storage.js';
 import type { PageIndexEntry } from './storage.js';
@@ -33,16 +34,19 @@ import { GitError, type GitIdentity } from './git.js';
 import { ensureAskpassScript, hasSpaceToken } from './gitCredentials.js';
 import { canAdministerSpace, effectivePageRole, effectiveRole, requireMayDelete, roleAtLeast } from './auth/session.js';
 import { HttpError, badRequest, forbidden, notFound } from './errors.js';
-import type { GitConflictChoice, PageAtShaResponse, PageHistoryEntry, SpaceGitConflict, User } from '../shared/contracts.js';
+import { officeFormat, type GitConflictChoice, type PageAtShaResponse, type PageHistoryEntry, type SpaceGitConflict, type SpaceRole, type User } from '../shared/contracts.js';
 // Circular import with collab.ts, which itself imports `* as gitSync from
 // './gitSync.js'` (for noteActivity). Safe here because every use below is
 // inside a function body, called long after both modules have finished
 // loading — never at this module's own top level.
+import { runWithAuditContext } from './audit.js';
 import * as collab from './collab.js';
 import * as cluster from './cluster/index.js';
 import * as lateWrite from './cluster/lateWrite.js';
+import * as spaceFs from './cluster/spaceFs.js';
+import { spaceTx } from './cluster/spaceTx.js';
+import { runWithSpaceContext, SpaceOwnershipLostError } from './cluster/spaceContext.js';
 import { pageSaving } from './errors.js';
-import { assertInsideOwnRepo } from './repoBoundary.js';
 
 const FOLIO_IDENTITY: GitIdentity = { name: 'Folio', email: 'folio@instance' };
 const QUIET_PERIOD_MS = 90_000;
@@ -66,9 +70,17 @@ const quietTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /** Cluster handover drain: activity is only recorded (no 90 s timer), and committed by flushAllPendingSyncs({ commitOnly }). */
 let draining = false;
 const dirtyDuringDrain = new Set<string>();
+const drainingSpaces = new Set<string>();
+const inFlightSyncs = new Map<string, Set<Promise<unknown>>>();
 
 export function setDraining(on: boolean): void {
   draining = on;
+}
+
+/** Per-space drain in active-active mode: suppresses new quiet timers for `space` only. */
+export function setSpaceDraining(space: string, on: boolean): void {
+  if (on) drainingSpaces.add(space);
+  else drainingSpaces.delete(space);
 }
 
 /** Cluster fence: drops every pending auto-commit without committing (the next leader commits what is on disk). */
@@ -76,10 +88,62 @@ export function cancelAllQuietTimers(): void {
   for (const t of quietTimers.values()) clearTimeout(t);
   quietTimers.clear();
   dirtyDuringDrain.clear();
+  drainingSpaces.clear();
+}
+
+/** Cancels both the quiet-period timer and the periodic fetch timer for a single space. */
+export function stopSpaceTimers(space: string): void {
+  const quiet = quietTimers.get(space);
+  if (quiet) {
+    clearTimeout(quiet);
+    quietTimers.delete(space);
+  }
+  dirtyDuringDrain.delete(space);
+  stopPeriodicFetchForSpace(space);
+}
+
+/** Waits for any in-flight `performSync(space)` calls to settle, bounded by `timeoutMs`. Returns true if all settled. */
+export async function awaitInFlightSync(space: string, timeoutMs: number): Promise<boolean> {
+  const active = inFlightSyncs.get(space);
+  if (!active || active.size === 0) return true;
+  if (timeoutMs <= 0) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = Promise.allSettled([...active]).then(() => true);
+  const timedOut = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([settled, timedOut]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Runs a detached timer-triggered `performSync(space)` cleanly outside any inherited
+ * HTTP audit/lease ALS, binding an explicit per-space context in active-active mode.
+ */
+export async function runDetachedSpaceSync(space: string): Promise<void> {
+  return runWithAuditContext({ clientIp: null, podId: cluster.currentPodId() }, () =>
+    cluster.runWithoutLeaseGeneration(async () => {
+      if (cluster.isClusterMode() && cluster.clusterConfig()?.mode === 'active-active') {
+        const lease = cluster.clusterRuntime()?.getHeldSpaceLease?.(space);
+        if (!lease) return;
+        await runWithSpaceContext(
+          { kind: 'space', space, term: lease.term, generation: lease.generation },
+          () => performSync(space),
+        );
+        return;
+      }
+      await performSync(space);
+    }),
+  );
 }
 
 /** Called after every write-back (collab debounce flush, direct PUT, structural mutation). Resets the space's ~90s quiet timer. */
 export function noteActivity(space: string): void {
+  if (drainingSpaces.has(space)) return;
   if (draining) {
     dirtyDuringDrain.add(space);
     return;
@@ -90,7 +154,7 @@ export function noteActivity(space: string): void {
     space,
     setTimeout(() => {
       quietTimers.delete(space);
-      performSync(space).catch((err) => {
+      runDetachedSpaceSync(space).catch((err) => {
         // eslint-disable-next-line no-console
         console.error(`[git-sync] auto-commit failed for "${space}":`, err);
       });
@@ -126,19 +190,19 @@ export async function flushAllPendingSyncs(opts: { commitOnly?: boolean; deadlin
 }
 
 /** Under the space's git lock, before anything commits: abandoned locks, then restricted files a sync left set aside. */
-async function recoverRepo(space: string, dir: string): Promise<void> {
+export async function recoverRepo(space: string, dir: string): Promise<void> {
   await releaseStaleLocks(space, dir);
   await gitRestricted.settleLeftovers(space, dir);
 }
 
 /** git.commitAll with the cluster late-write guard (lateWrite.commitAllVerified); plain commitAll in single-instance mode. */
-function commitVerified(space: string, dir: string, message: string, author: GitIdentity): Promise<boolean> {
+export function commitVerified(space: string, dir: string, message: string, author: GitIdentity): Promise<boolean> {
   return lateWrite.commitAllVerified(space, dir, () => git.commitAll(dir, message, author));
 }
 
-/** Cluster mode: a sync phase that mutates the clone never starts once this pod lost the lease. */
-function assertLease(): void {
-  if (cluster.isClusterMode() && !cluster.getHeldLease()) throw pageSaving();
+/** Cluster mode: a sync phase that mutates the clone never starts once this pod lost the space/instance lease. */
+function assertLease(space: string): void {
+  if (cluster.isClusterMode() && !cluster.getHeldLease(space)) throw pageSaving();
 }
 
 // --- core sync -------------------------------------------------------------
@@ -148,24 +212,53 @@ async function setSpaceStatus(
   fields: { status: string; lastSyncAt?: boolean; lastError?: string | null },
   actor: GitIdentity,
 ): Promise<void> {
-  await query(
-    `UPDATE spaces
-        SET status = $2,
-            last_sync_at = CASE WHEN $6 THEN now() ELSE last_sync_at END,
-            last_sync_by_name = CASE WHEN $6 THEN $4 ELSE last_sync_by_name END,
-            last_sync_by_email = CASE WHEN $6 THEN $5 ELSE last_sync_by_email END,
-            last_error = $3
-      WHERE slug = $1`,
-    [space, fields.status, fields.lastError ?? null, actor.name, actor.email, Boolean(fields.lastSyncAt)],
+  await spaceTx(space, () =>
+    query(
+      `UPDATE spaces
+          SET status = $2,
+              last_sync_at = CASE WHEN $6 THEN now() ELSE last_sync_at END,
+              last_sync_by_name = CASE WHEN $6 THEN $4 ELSE last_sync_by_name END,
+              last_sync_by_email = CASE WHEN $6 THEN $5 ELSE last_sync_by_email END,
+              last_error = $3
+        WHERE slug = $1`,
+      [space, fields.status, fields.lastError ?? null, actor.name, actor.email, Boolean(fields.lastSyncAt)],
+    ),
   );
+}
+
+export interface StoredGitConflict {
+  path: string;
+  kind: SpaceGitConflict['kind'];
+  deletedBy?: 'folio' | 'git';
+}
+
+async function collectDiskConflicts(dir: string): Promise<StoredGitConflict[]> {
+  const found: StoredGitConflict[] = [];
+  for (const rec of await git.readConflictLedger(dir)) {
+    if (rec.kind !== 'text' && (await fileExists(path.join(dir, rec.path)))) {
+      found.push({ path: rec.path, kind: rec.kind, ...(rec.deletedBy ? { deletedBy: rec.deletedBy } : {}) });
+    }
+  }
+  const have = new Set(found.map((f) => f.path));
+  for (const p of await git.listConflictedFiles(dir)) {
+    if (!have.has(p)) found.push({ path: p, kind: 'text' });
+  }
+  return found;
+}
+
+async function persistSpaceConflicts(space: string, conflicts: readonly StoredGitConflict[]): Promise<void> {
+  await spaceTx(space, () => query('UPDATE spaces SET git_conflicts = $2::jsonb WHERE slug = $1', [space, JSON.stringify(conflicts)]));
 }
 
 const UNRESOLVED_MESSAGE = 'unresolved conflicts remain';
 
 async function fileExists(abs: string): Promise<boolean> {
-  return fsp.access(abs).then(
+  return spaceFs.access(abs).then(
     () => true,
-    () => false,
+    (err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return false;
+    },
   );
 }
 
@@ -221,11 +314,11 @@ export interface SyncResult {
  * callers (the sync route) surface that in the response body.
  */
 export async function performSync(space: string, requestedBy?: GitIdentity): Promise<SyncResult> {
-  return withGitSpaceLock(space, async () => {
+  const run = withGitSpaceLock(space, async () => {
     const actor = requestedBy ?? authorFor(space);
     const dir = storageMod.getRepoDir(space);
     // A pod that lost the lease (or never had it) neither commits nor reports a status.
-    if (cluster.isClusterMode() && !cluster.getHeldLease()) return { status: 'error', ahead: 0, behind: 0, lastError: 'this instance does not hold the cluster lease' };
+    if (cluster.isClusterMode() && !cluster.getHeldLease(space)) return { status: 'error', ahead: 0, behind: 0, lastError: 'this instance does not hold the cluster lease' };
     const branch = await storageMod.getSpaceInfo(space).then((s) => s?.git?.branch ?? 'main');
 
     await setSpaceStatus(space, { status: 'syncing' }, actor);
@@ -245,7 +338,7 @@ export async function performSync(space: string, requestedBy?: GitIdentity): Pro
       await commitVerified(space, dir, 'folio:update', actor);
 
       if (remote) {
-        assertLease();
+        assertLease(space);
         // A fetch only brings objects in: the working tree is not touched, so the rooms keep saving while it runs,
         // and what they saved meanwhile is settled and committed once more before the merge.
         await git.fetch(dir, askpass, space);
@@ -265,7 +358,7 @@ export async function performSync(space: string, requestedBy?: GitIdentity): Pro
             // Include direct edits admitted while fetching. A dirty working tree here
             // could otherwise make Git refuse to merge a file we have just edited.
             await commitVerified(space, dir, 'folio:update', actor);
-            assertLease();
+            assertLease(space);
             const base = await git.headSha(dir);
             const merge = await git.mergeFetchedRemote(dir, branch, askpass, space);
             kept = await settleRestrictedCollisions(space, dir, merge.collisions);
@@ -316,6 +409,7 @@ export async function performSync(space: string, requestedBy?: GitIdentity): Pro
         }
         collab.endHoldWindow(space);
         if (conflict) {
+          await persistSpaceConflicts(space, await collectDiskConflicts(dir));
           await setSpaceStatus(space, { status: 'conflict', lastSyncAt: true, lastError: 'merge produced conflict markers' }, actor);
           const ab = await git.aheadBehind(dir, branch);
           return { status: 'conflict', ahead: ab.ahead, behind: ab.behind, lastError: 'merge produced conflict markers' };
@@ -328,9 +422,13 @@ export async function performSync(space: string, requestedBy?: GitIdentity): Pro
         // recorded in the ledger until someone explicitly resolves it.
         const unresolved = await unresolvedConflicts(dir, branch, askpass, space);
         const stillConflicted = unresolved.length > 0;
+        await persistSpaceConflicts(
+          space,
+          unresolved.map((r) => ({ path: r.path, kind: r.kind, ...(r.deletedBy ? { deletedBy: r.deletedBy } : {}) })),
+        );
         let pushDeferred = false;
         if (!stillConflicted) {
-          assertLease();
+          assertLease(space);
           // Cluster mode: no outgoing commit may carry a stale late write (lateWrite.beforePush); null otherwise.
           const gate = await lateWrite.beforePush(space, dir, branch, () => git.commitAll(dir, 'folio:update', actor));
           if (gate && !gate.ok) pushDeferred = true;
@@ -355,12 +453,24 @@ export async function performSync(space: string, requestedBy?: GitIdentity): Pro
       return { status: 'local', ahead: 0, behind: 0, lastError: null };
     } catch (err) {
       collab.endHoldWindow(space); // a sync that failed midway applies nothing more: the held rooms may retry
-      if (cluster.isClusterMode() && !cluster.getHeldLease()) return { status: 'error', ahead: 0, behind: 0, lastError: 'this instance lost the cluster lease' };
+      if (cluster.isClusterMode() && !cluster.getHeldLease(space)) return { status: 'error', ahead: 0, behind: 0, lastError: 'this instance lost the cluster lease' };
       const message = err instanceof GitError ? err.message : err instanceof Error ? err.message : String(err);
       await setSpaceStatus(space, { status: 'error', lastSyncAt: true, lastError: message }, actor);
       return { status: 'error', ahead: 0, behind: 0, lastError: message };
     }
   });
+  let set = inFlightSyncs.get(space);
+  if (!set) {
+    set = new Set();
+    inFlightSyncs.set(space, set);
+  }
+  set.add(run);
+  try {
+    return await run;
+  } finally {
+    set.delete(run);
+    if (set.size === 0) inFlightSyncs.delete(space);
+  }
 }
 
 /**
@@ -374,9 +484,9 @@ async function applyMergeFromDisk(entry: storageMod.PageIndexEntry, id: string, 
   if (!(await git.fileMatchesCommit(dir, 'HEAD', repoRelPath))) return false;
   let raw: string;
   try {
-    await assertInsideOwnRepo(entry.absPath);
-    raw = await fsp.readFile(entry.absPath, 'utf8');
-  } catch {
+    raw = await spaceFs.readTextFile(entry.absPath);
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return false;
   }
   try {
@@ -522,7 +632,7 @@ export async function resetSpaceToRemote(space: string, requestedBy?: GitIdentit
       await collab.flushAll();
       // Until the open rooms hold the reset files, a save firing meanwhile would write their old state back over them.
       const { backupRef, changed } = await collab.withSpaceSavesPaused(space, async () => {
-        assertLease();
+        assertLease(space);
         const reset = await git.resetToRemote(dir, branch, askpass, space);
         const kept = await settleRestrictedCollisions(space, dir, reset.collisions);
         await lateWrite.recordExternalPaths(space, reset.changed.filter((p) => !kept.has(p)));
@@ -541,6 +651,7 @@ export async function resetSpaceToRemote(space: string, requestedBy?: GitIdentit
       });
 
       const ab = await git.aheadBehind(dir, branch);
+      await persistSpaceConflicts(space, []);
       await setSpaceStatus(space, { status: 'clean', lastSyncAt: true, lastError: null }, actor);
       return { status: 'clean', ahead: ab.ahead, behind: ab.behind, lastError: null, backupRef, changedCount: changed.length };
     } catch (err) {
@@ -569,24 +680,94 @@ export async function resetSpaceToRemote(space: string, requestedBy?: GitIdentit
  * `viewer` filters the list by page access (no instance-admin or space-admin bypass, same as every page route):
  * a conflict on a page the viewer cannot read is left out entirely, path included.
  */
-export async function getSpaceConflicts(space: string, viewer: User): Promise<SpaceGitConflict[]> {
-  const dir = storageMod.getRepoDir(space);
-  const rootPath = storageMod.getRootPath(space);
-  const found: Array<{ path: string; kind: SpaceGitConflict['kind']; deletedBy?: 'folio' | 'git' }> = [];
-  try {
-    for (const rec of await git.readConflictLedger(dir)) {
-      if (rec.kind !== 'text' && (await fileExists(path.join(dir, rec.path)))) found.push({ path: rec.path, kind: rec.kind, deletedBy: rec.deletedBy });
+function isPageLikePath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  return (
+    lower.endsWith('.md') ||
+    lower.endsWith('.mdx') ||
+    lower.endsWith('.excalidraw.svg') ||
+    lower.endsWith('.pdf') ||
+    lower.endsWith('.canvas') ||
+    lower.endsWith('.base') ||
+    officeFormat(lower) !== undefined ||
+    lower.split('/').some((seg) => seg.endsWith('.artifact'))
+  );
+}
+
+/** PG-only access check for unindexed conflicts in active-active mode (zero disk I/O, enforces page ACLs even for space admins). */
+async function canViewerSeeUnindexedConflictPg(
+  space: string,
+  relPath: string,
+  viewer: User,
+  spaceRole: SpaceRole | undefined,
+  isSpaceAdmin: boolean,
+): Promise<boolean> {
+  // Check retained page_access rules (migrations 076/077) before any admin fallback: space admins never bypass page ACLs.
+  const retainedRules = await query<{ page_id: string }>(
+    `SELECT page_id FROM page_access WHERE space_slug = $1 AND lower(last_path) = lower($2)`,
+    [space, relPath],
+  );
+  for (const rule of retainedRules) {
+    const sources = await roles.loadUnindexedRuleSources(viewer.id, rule.page_id, space);
+    if (!roleAtLeast(roles.resolvePageRole(viewer.id, spaceRole, sources), 'viewer')) return false;
+  }
+  const refs = await query<{ source_page_id: string }>(
+    `SELECT DISTINCT l.source_page_id
+       FROM page_links l
+       JOIN pages_index s ON s.id = l.source_page_id
+      WHERE s.space_slug = $1
+        AND l.kind IN ('asset', 'page')
+        AND l.target_path = $2`,
+    [space, relPath],
+  );
+  if (refs.length > 0) {
+    for (const ref of refs) {
+      const entry = await storageMod.getEntry(ref.source_page_id);
+      if (!entry || !roleAtLeast(await effectivePageRole(viewer, entry), 'viewer')) return false;
     }
-    const have = new Set(found.map((f) => f.path));
-    for (const p of await git.listConflictedFiles(dir)) if (!have.has(p)) found.push({ path: p, kind: 'text' });
-  } catch {
-    return [];
+    if (isPageLikePath(relPath) && !isSpaceAdmin) return false;
+    return true;
+  }
+  if (isPageLikePath(relPath)) return isSpaceAdmin;
+  return isSpaceAdmin;
+}
+
+export async function getSpaceConflicts(space: string, viewer: User): Promise<SpaceGitConflict[]> {
+  const spaceRole = await effectiveRole(viewer, space);
+  if (!roleAtLeast(spaceRole, 'viewer')) return [];
+  const isSpaceAdmin = roleAtLeast(spaceRole, 'admin');
+  const isActiveActive = cluster.clusterConfig()?.mode === 'active-active';
+  const row = await queryOne<{ git_conflicts: unknown; root_path: string }>(
+    `SELECT git_conflicts, root_path FROM spaces WHERE slug = $1 AND NOT creating AND NOT deleting`,
+    [space],
+  );
+  if (!row) return [];
+  const rootPath = row.root_path ?? '';
+  let found: StoredGitConflict[] = [];
+  if (Array.isArray(row.git_conflicts)) {
+    found = row.git_conflicts.filter(
+      (c): c is StoredGitConflict =>
+        Boolean(c) &&
+        typeof c === 'object' &&
+        typeof (c as StoredGitConflict).path === 'string' &&
+        typeof (c as StoredGitConflict).kind === 'string',
+    );
+  } else if (!isActiveActive) {
+    try {
+      found = await collectDiskConflicts(storageMod.getRepoDir(space));
+    } catch (err) {
+      if (err instanceof Error && err.name === 'SpaceOwnershipLostError') throw err;
+      return [];
+    }
   }
   const out: SpaceGitConflict[] = [];
   for (const f of found) {
+    // Check repo-root and monorepo `.agent/**` BEFORE rootPath stripping so non-empty root_path never leaks agent files.
+    if ((isAgentPath(f.path) || f.path.split('/').includes(AGENT_FOLDER)) && !isSpaceAdmin) continue;
     const base: SpaceGitConflict = { path: f.path, kind: f.kind, ...(f.deletedBy ? { deletedBy: f.deletedBy } : {}) };
     const relPath = relPathUnderRoot(rootPath, f.path);
     if (relPath !== null) {
+      if (isAgentPath(relPath) && !isSpaceAdmin) continue;
       const id = await storageMod.getEntryIdByExactPath(space, relPath);
       if (id) {
         const entry = await storageMod.getEntry(id);
@@ -596,12 +777,16 @@ export async function getSpaceConflicts(space: string, viewer: User): Promise<Sp
         out.push({ ...base, pageId: id, title: entry?.title });
         continue;
       }
-      // An attachment only restricted pages reference is hidden from this viewer, as /files hides it.
-      try {
-        await fileAccess.requireUnindexedFileAccess(viewer, space, relPath);
-      } catch (err) {
-        if (err instanceof HttpError && err.status === 404) continue;
-        throw err;
+      if (isActiveActive) {
+        if (!(await canViewerSeeUnindexedConflictPg(space, relPath, viewer, spaceRole, isSpaceAdmin))) continue;
+      } else {
+        // An attachment only restricted pages reference is hidden from this viewer, as /files hides it.
+        try {
+          await fileAccess.requireUnindexedFileAccess(viewer, space, relPath);
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 404) continue;
+          throw err;
+        }
       }
     }
     out.push(base);
@@ -678,11 +863,11 @@ export async function resolveConflict(space: string, repoPath: string, choice: G
     if (choice === 'delete-page') {
       // An indexed page was already moved to the trash by deletePage above: removing the path again could delete a
       // file recreated since, with no trash copy. Only a file the index never knew still needs removing.
-      if (!id) await lateWrite.removeRepoPath(abs);
+      if (!id) await spaceFs.rm(abs);
     } else if (choice === 'take-git') {
       if (!rec.theirsSha) throw badRequest('the remote version of this file is not recorded');
       const askpass = (await hasSpaceToken(space)) ? await ensureAskpassScript() : undefined;
-      await storageMod.writeFileAtomic(abs, await git.readBlob(dir, rec.theirsSha, askpass, space));
+      await spaceFs.writeFileAtomic(abs, await git.readBlob(dir, rec.theirsSha, askpass, space));
     }
     await git.writeConflictLedger(dir, ledger.filter((r) => r.path !== rec.path));
     await commitVerified(space, dir, `folio: resolve conflict in ${rec.path} (${choice})`, actor);
@@ -690,6 +875,10 @@ export async function resolveConflict(space: string, repoPath: string, choice: G
 
     const askpass = (await hasSpaceToken(space)) ? await ensureAskpassScript() : undefined;
     const unresolved = await unresolvedConflicts(dir, branch, askpass, space);
+    await persistSpaceConflicts(
+      space,
+      unresolved.map((r) => ({ path: r.path, kind: r.kind, ...(r.deletedBy ? { deletedBy: r.deletedBy } : {}) })),
+    );
     const ab = await git.aheadBehind(dir, branch);
     const status = unresolved.length > 0 ? 'conflict' : ab.ahead > 0 ? 'ahead' : ab.behind > 0 ? 'behind' : 'clean';
     const lastError = unresolved.length > 0 ? UNRESOLVED_MESSAGE : null;
@@ -708,26 +897,41 @@ export async function startPeriodicFetchForSpace(space: string): Promise<void> {
   const stagger = Math.floor(Math.random() * FETCH_INTERVAL_MS);
   const timer = setTimeout(() => {
     const interval = setInterval(() => {
-      performSync(space).catch((err) => {
+      runDetachedSpaceSync(space).catch((err) => {
         // eslint-disable-next-line no-console
         console.error(`[git-sync] periodic fetch failed for "${space}":`, err);
       });
     }, FETCH_INTERVAL_MS);
+    interval.unref?.();
     periodicTimers.set(space, interval);
-    performSync(space).catch(() => {});
+    runDetachedSpaceSync(space).catch(() => {});
   }, stagger);
+  timer.unref?.();
   // store the stagger timer itself under the same key until it fires and replaces itself
   periodicTimers.set(space, timer as unknown as ReturnType<typeof setInterval>);
 }
 
+export function stopPeriodicFetchForSpace(space: string): void {
+  const t = periodicTimers.get(space);
+  if (!t) return;
+  clearTimeout(t as unknown as ReturnType<typeof setTimeout>);
+  clearInterval(t);
+  periodicTimers.delete(space);
+}
+
 export function stopAllPeriodicFetch(): void {
-  for (const t of periodicTimers.values()) clearTimeout(t as unknown as ReturnType<typeof setTimeout>);
+  for (const t of periodicTimers.values()) {
+    clearTimeout(t as unknown as ReturnType<typeof setTimeout>);
+    clearInterval(t);
+  }
   periodicTimers.clear();
 }
 
 /** Called once at boot: starts the periodic loop for every space that currently has a remote configured. */
 export async function startPeriodicFetchForAllSpaces(): Promise<void> {
-  const rows = await query<{ slug: string }>(`SELECT slug FROM spaces WHERE repo_url IS NOT NULL`);
+  const rows = await query<{ slug: string }>(
+    `SELECT slug FROM spaces WHERE repo_url IS NOT NULL AND NOT creating AND NOT deleting`,
+  );
   for (const row of rows) await startPeriodicFetchForSpace(row.slug);
 }
 
@@ -769,7 +973,10 @@ async function openPageFile(pageId: string) {
   const askpass = (await hasSpaceToken(entry.space)) ? await ensureAskpassScript() : undefined;
   const carriesId = !KINDS_WITHOUT_FILE_ID.has(entry.kind);
   // The id in the file can differ from the page's in a light-footprint space (two files with the same id): both are this page.
-  const inFile = carriesId ? fileIdOf(entry.kind, await fsp.readFile(entry.absPath, 'utf8').catch(() => '')) : undefined;
+  const inFile = carriesId ? fileIdOf(entry.kind, await spaceFs.readTextFile(entry.absPath).catch((err) => {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    return '';
+  })) : undefined;
   const whose = (raw: string): 'page' | 'other' | 'unknown' => {
     const id = carriesId ? fileIdOf(entry.kind, raw) : undefined;
     if (id === undefined) return 'unknown';

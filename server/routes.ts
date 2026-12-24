@@ -1,7 +1,8 @@
 import { withSpaceWrite } from './spaceWrites.js';
 import { z } from 'zod';
 import { setArtifactTitleIcon } from './artifact/service.js';
-import * as fsSync from 'node:fs';
+import { clusterRoute } from './cluster/routeConfig.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import { posix as pathPosix } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
@@ -125,13 +126,24 @@ import { buildSpaceZip } from './export/spaceZip.js';
 import * as importProgress from './spaceImportProgress.js';
 import * as pageAccess from './pageAccess.js';
 import { liveCopyContent, resolveCopyScope } from './copyScope.js';
+import {
+  collectCrossSpaceCopyPayload,
+  fetchCrossSpaceCopyPayload,
+  getInternalRpcTransport,
+  materializeCrossSpaceCopy,
+  resolveSpaceExecutionTarget,
+  serializeSessionActor,
+  type SerializedRpcActor,
+} from './cluster/internalRpc.js';
+import { runWithSpaceContext } from './cluster/spaceContext.js';
 import { journalSettingsBySpace } from './journal.js';
 import { clearTemplateDescription, setTemplateDescription } from './templateMeta.js';
 import { recordPageChange, snapshotPageChange } from './pageChanges.js';
 import * as bootScan from './bootScan.js';
+import * as cluster from './cluster/index.js';
+import { query } from './db/pool.js';
 import { isGitHubConnectEnabled } from './auth/githubConnect.js';
 import { parseBaseConfig } from '../shared/bases/parse.js';
-import { assertInsideOwnRepo } from './repoBoundary.js';
 
 /**
  * Round 29: the shape every board write on this file funnels through — the
@@ -264,10 +276,19 @@ function repoHost(repoUrl: string): string {
 }
 
 export function registerRoutes(app: FastifyInstance): void {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  const spaceMemberRoute = clusterRoute({ kind: 'param', name: 'space' }, 'member');
+  const spaceMemberCookieRoute = clusterRoute({ kind: 'param', name: 'space' }, 'member', true);
+  const spaceAdminCookieRoute = clusterRoute({ kind: 'param', name: 'space' }, 'space-admin', true);
+  const spaceInstanceAdminRoute = clusterRoute({ kind: 'param', name: 'space' }, 'instance-admin', true);
+  const pageMemberRoute = clusterRoute({ kind: 'page', param: 'id' }, 'member');
+  const pageMemberCookieRoute = clusterRoute({ kind: 'page', param: 'id' }, 'member', true);
+  const shareIdCookieRoute = clusterRoute({ kind: 'shareId', param: 'id' }, 'member', true);
+
   // --- Config -----------------------------------------------------------
 
   /** Instance-wide config the client needs before it knows which space it's in. Any authenticated user (no space role check — this is instance-level, not space-scoped). */
-  app.get('/api/config', async (): Promise<FolioConfig> => {
+  app.get('/api/config', noneRoute, async (): Promise<FolioConfig> => {
     return { defaultRepoUrl: process.env.FOLIO_DEFAULT_REPO_URL || null, githubOAuth: isGitHubConnectEnabled(), newPageMode: instanceNewPageMode() };
   });
 
@@ -277,7 +298,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * and explicitly rejects PATs: following a link in the browser is an
    * interactive account action. Existing stronger roles are never downgraded.
    */
-  app.post('/api/invite/:token/accept-existing', async (request): Promise<AuthState> => {
+  app.post('/api/invite/:token/accept-existing', noneRoute, async (request): Promise<AuthState> => {
     session.requireCookieAuth(request);
     const { token } = request.params as { token: string };
     const current = request.authUser!;
@@ -312,7 +333,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** Lists a remote's branches without cloning it — feeds the create-space dialog's branch picker. Any authenticated user; not space-scoped (there's no space yet). */
-  app.post('/api/git/branches', async (request): Promise<RepoBranches> => {
+  app.post('/api/git/branches', noneRoute, async (request): Promise<RepoBranches> => {
     assertNotDemo('Browsing a remote repository');
     const body = parseBody(listBranchesBodySchema, request.body);
     try {
@@ -337,7 +358,7 @@ export function registerRoutes(app: FastifyInstance): void {
   // Round 11: GET /api/git/repos?host=<host> — lists the caller's repos on a
   // provider using their OWN saved credential for that host (never a
   // caller-supplied token; this route only ever reads what's already saved).
-  app.get('/api/git/repos', async (request): Promise<GitProviderRepos> => {
+  app.get('/api/git/repos', noneRoute, async (request): Promise<GitProviderRepos> => {
     assertNotDemo('Browsing a remote repository');
     const host = queryString(request.query, 'host');
     if (!host) throw badRequest('host is required');
@@ -368,7 +389,7 @@ export function registerRoutes(app: FastifyInstance): void {
   // entirely -> falls back to the same host-based auto-token match POST
   // /api/spaces and POST /api/git/branches already use, so a public repo
   // (or one matching an auto-detected saved credential) still works.
-  app.get('/api/git/tree', async (request): Promise<GitRepoTreeResponse> => {
+  app.get('/api/git/tree', noneRoute, async (request): Promise<GitRepoTreeResponse> => {
     assertNotDemo('Browsing a remote repository');
     const repoUrl = queryString(request.query, 'repoUrl');
     const branch = queryString(request.query, 'branch');
@@ -407,7 +428,7 @@ export function registerRoutes(app: FastifyInstance): void {
 
   // --- Spaces ---------------------------------------------------------
 
-  app.get('/api/spaces', { preHandler: bindOfflineReaderAccount }, async (request) => {
+  app.get('/api/spaces', { preHandler: bindOfflineReaderAccount, ...noneRoute }, async (request) => {
     const user = request.authUser!;
     const myRoles = await session.membershipsFor(user);
     const memberSpaces = (await storage.listSpaces()).filter((s) => s.slug in myRoles);
@@ -460,14 +481,40 @@ export function registerRoutes(app: FastifyInstance): void {
   // Incident 15.09: boot-time indexing now runs in the background (server/bootScan.ts);
   // this is how an instance admin sees which space, if any, failed to index — the
   // host's own logs aren't reachable from here.
-  app.get('/api/admin/boot-scan', async (request) => {
+  app.get('/api/admin/boot-scan', noneRoute, async (request) => {
     // Cookie-only, like every other admin endpoint: scan errors name spaces and files.
     session.requireCookieAuth(request);
     session.requireInstanceAdmin(request);
-    return bootScan.getBootScanStatus();
+    const local = bootScan.getBootScanStatus();
+    if (cluster.isClusterMode() || (local.startedAt === null && local.results.length === 0)) {
+      const rows = await query<{ slug: string; last_scan_report: storage.SpaceScanReport | null }>(
+        `SELECT slug, last_scan_report FROM spaces WHERE NOT creating AND NOT deleting ORDER BY slug`,
+      );
+      const scanned = rows.filter((r) => r.last_scan_report !== null);
+      if (scanned.length > 0 || cluster.isClusterMode()) {
+        const results = scanned.map((r) => ({
+          slug: r.slug,
+          ok: r.last_scan_report!.ok !== false,
+          ms: typeof r.last_scan_report!.ms === 'number' ? r.last_scan_report!.ms : 0,
+          ...(r.last_scan_report!.error ? { error: r.last_scan_report!.error } : {}),
+        }));
+        const timestamps = scanned
+          .map((r) => r.last_scan_report!.scannedAt)
+          .filter((t): t is string => typeof t === 'string')
+          .sort();
+        return {
+          startedAt: local.startedAt ?? timestamps[0] ?? null,
+          finishedAt: local.finishedAt ?? timestamps[timestamps.length - 1] ?? null,
+          current: local.current,
+          total: rows.length,
+          results,
+        };
+      }
+    }
+    return local;
   });
 
-  app.get('/api/admin/spaces', async (request) => {
+  app.get('/api/admin/spaces', noneRoute, async (request) => {
     // Cookie-only, like every other admin endpoint (DEV-PLAN round 7:
     // "Admin endpoints are NOT available to a PAT whatever its scope") — this one
     // returns every space on the instance WITH its member list, i.e. exactly
@@ -477,7 +524,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return buildAdminSpacesList(request.authUser!);
   });
 
-  app.get('/api/admin/spaces/:space/export.zip', async (request, reply) => {
+  app.get('/api/admin/spaces/:space/export.zip', spaceMemberCookieRoute, async (request, reply) => {
     // Content, not management: a space ADMIN member only (docs/spec-access.md — no content path on isAdmin alone).
     // An instance admin who is not a member admin self-grants first (audited). requireSpaceRole has no instance-admin bypass.
     session.requireCookieAuth(request);
@@ -491,7 +538,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return reply.send(archive);
   });
 
-  app.patch('/api/admin/spaces/:space', async (request) => {
+  app.patch('/api/admin/spaces/:space', spaceInstanceAdminRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Renaming a space');
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
@@ -509,7 +556,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.delete('/api/admin/spaces/:space', async (request) => {
+  app.delete('/api/admin/spaces/:space', spaceInstanceAdminRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Deleting a space');
     session.requireCookieAuth(request);
     const admin = session.requireInstanceAdmin(request);
@@ -520,7 +567,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
-  app.post('/api/spaces', async (request, reply) => {
+  app.post('/api/spaces', clusterRoute({ kind: 'creating' }, 'none'), async (request, reply) => {
     assertNotDemo('Creating a space');
     session.requireWriteScope(request);
     const user = request.authUser!;
@@ -528,7 +575,7 @@ export function registerRoutes(app: FastifyInstance): void {
     // "Any authenticated user may create a space and becomes its admin" (DEV-PLAN round 2).
     let space: SpaceWithVaultNote;
     if (body.repoUrl) {
-      if (body.importId) importProgress.startSpaceImport(body.importId, user.id);
+      if (body.importId) await importProgress.startSpaceImport(body.importId, user.id);
       // QA-3 P0: without this, "any authenticated user may create a space"
       // meant any authenticated user could clone ANY local directory — e.g.
       // data/repos/<someone else's private space> via file:// or a bare
@@ -542,7 +589,7 @@ export function registerRoutes(app: FastifyInstance): void {
           throw badRequest('invalid repository URL');
         }
         git.assertNoRepoUrlUserinfo(body.repoUrl);
-        if (body.importId) importProgress.phaseSpaceImport(body.importId, 'checking', 4);
+        if (body.importId) await importProgress.phaseSpaceImport(body.importId, 'checking', 4);
         const token = await userGitCredentials.resolveGitToken(user.id, body.repoUrl, body.token);
         space = await storage.createSpaceFromRepo({
           name: body.name,
@@ -553,12 +600,17 @@ export function registerRoutes(app: FastifyInstance): void {
           token,
           lightFootprint: body.lightFootprint,
           onProgress: body.importId
-            ? (progress) => importProgress.updateSpaceImport(body.importId!, progress)
+            ? (progress) => {
+                void importProgress.updateSpaceImport(body.importId!, progress);
+              }
             : undefined,
+          onPublish: async (slug) => {
+            await authStore.setMembership(slug, user.id, 'admin');
+          },
         });
         await startPeriodicFetchForSpace(space.slug);
       } catch (err) {
-        if (body.importId) importProgress.failSpaceImport(body.importId, err instanceof Error ? err.message : String(err));
+        if (body.importId) await importProgress.failSpaceImport(body.importId, err instanceof Error ? err.message : String(err));
         throw err;
       }
     } else {
@@ -566,32 +618,34 @@ export function registerRoutes(app: FastifyInstance): void {
       space = await storage.createSpace(body.name, user.id, {
         starterTemplates: true,
         language: uiLanguageSchema.parse(resolveTextLanguage(user.lang, request.headers['accept-language'])),
+        onPublish: async (slug) => {
+          await authStore.setMembership(slug, user.id, 'admin');
+        },
       });
     }
-    await authStore.setMembership(space.slug, user.id, 'admin');
-    if (body.importId) importProgress.finishSpaceImport(body.importId);
+    if (body.importId) await importProgress.finishSpaceImport(body.importId);
     reply.status(201);
     return { ...space, myRole: 'admin' };
   });
 
-  app.get('/api/spaces/import-progress/:id', async (request) => {
+  app.get('/api/spaces/import-progress/:id', noneRoute, async (request) => {
     session.requireWriteScope(request);
     const { id } = request.params as { id: string };
-    const progress = importProgress.getSpaceImport(id, request.authUser!.id);
+    const progress = await importProgress.getSpaceImport(id, request.authUser!.id);
     if (!progress) throw notFound('space import');
     return progress;
   });
 
   // Index v2 (Obsidian brief wave 1b): space-wide reads of the page index, viewer+, filtered in SQL to the pages
   // the caller may read (accessSql.ts) — counts and lists never include a closed page.
-  app.get('/api/spaces/:space/tags', async (request) => {
+  app.get('/api/spaces/:space/tags', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const response: SpaceTagsResponse = { tags: await indexRead.listSpaceTags(space, userViewer(request.authUser!)) };
     return response;
   });
 
-  app.get('/api/spaces/:space/unresolved-links', async (request) => {
+  app.get('/api/spaces/:space/unresolved-links', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const limit = indexRead.clampUnresolvedLimit(queryString(request.query, 'limit'));
@@ -600,7 +654,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return response;
   });
 
-  app.get('/api/spaces/:space/orphans', async (request) => {
+  app.get('/api/spaces/:space/orphans', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const response: OrphansResponse = { pages: await indexRead.listOrphans(space, userViewer(request.authUser!)) };
@@ -609,7 +663,7 @@ export function registerRoutes(app: FastifyInstance): void {
 
   // Graph view (16.10.2026): the space's links as nodes and edges, viewer+, filtered in SQL with the same rules
   // (server/graph.ts) — a page the caller cannot open is never a node, and a link to it is not drawn at all.
-  app.get('/api/spaces/:space/graph', async (request) => {
+  app.get('/api/spaces/:space/graph', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const q = request.query as Record<string, unknown>;
@@ -617,7 +671,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return response;
   });
 
-  app.get('/api/spaces/:space/tree', async (request) => {
+  app.get('/api/spaces/:space/tree', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     const role = await session.requireSpaceRole(request, space, 'viewer');
     const allowed = await session.readablePageIds(request.authUser!, space, role);
@@ -637,7 +691,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { tree };
   });
 
-  app.post('/api/pages/validate-recents', async (request) => {
+  app.post('/api/pages/validate-recents', noneRoute, async (request) => {
     const body = parseBody(validateRecentPagesBodySchema, request.body);
     const user = request.authUser!;
     const valid: string[] = [];
@@ -650,7 +704,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { valid };
   });
 
-  app.get('/api/spaces/:space/templates', async (request) => {
+  app.get('/api/spaces/:space/templates', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     const role = await session.requireSpaceRole(request, space, 'viewer');
     const allowed = await session.readablePageIds(request.authUser!, space, role);
@@ -659,7 +713,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** "New template": a blank document in `_templates/` with a name and an optional description. */
-  app.post('/api/spaces/:space/templates', async (request, reply) => {
+  app.post('/api/spaces/:space/templates', spaceMemberRoute, async (request, reply) => {
     const { space } = request.params as { space: string };
     const body = parseBody(createBlankTemplateBodySchema, request.body);
     const user = request.authUser!;
@@ -681,7 +735,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** The `_templates/` folder as a tree (any kind of page, subpages nested) — the template picker's tree. */
-  app.get('/api/spaces/:space/templates/tree', async (request) => {
+  app.get('/api/spaces/:space/templates/tree', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     const role = await session.requireSpaceRole(request, space, 'viewer');
     const allowed = await session.readablePageIds(request.authUser!, space, role);
@@ -689,7 +743,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { tree };
   });
 
-  app.get('/api/spaces/:space/git', async (request) => {
+  app.get('/api/spaces/:space/git', spaceMemberRoute, async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const info = await storage.getSpaceInfo(space);
@@ -700,7 +754,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return info.git;
   });
 
-  app.post('/api/spaces/:space/sync', async (request) => {
+  app.post('/api/spaces/:space/sync', clusterRoute({ kind: 'param', name: 'space' }, 'editor-or-instance-admin'), async (request) => {
     assertNotDemoAccount(request.authUser!, 'Syncing a space with git');
     const { space } = request.params as { space: string };
     // 16.10.2026 (owner): "Sync now" is for anyone who may edit the space — it only commits, pulls and pushes,
@@ -717,7 +771,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** Explicit resolution of one deletion or binary conflict recorded by a merge; the next sync then pushes. Same gate as Sync: anyone who may edit the space. */
-  app.post('/api/spaces/:space/git/resolve-conflict', async (request): Promise<ResolveGitConflictResponse> => {
+  app.post('/api/spaces/:space/git/resolve-conflict', clusterRoute({ kind: 'param', name: 'space' }, 'editor-or-cookie-instance-admin'), async (request): Promise<ResolveGitConflictResponse> => {
     assertNotDemoAccount(request.authUser!, 'Resolving a git conflict');
     const { space } = request.params as { space: string };
     // A token acts only through its own role in the space: no instance-admin bypass.
@@ -747,7 +801,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * (which never discards local content), so it gets at least the same gate,
    * never a looser one.
    */
-  app.post('/api/spaces/:space/git/reset-to-remote', async (request): Promise<ResetToRemoteResponse> => {
+  app.post('/api/spaces/:space/git/reset-to-remote', spaceAdminCookieRoute, async (request): Promise<ResetToRemoteResponse> => {
     assertNotDemoAccount(request.authUser!, 'Resetting a space to the remote');
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
@@ -773,7 +827,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * fetch a fresh createSpaceFromRepo space gets, so this space behaves
    * identically to one created "from repo" from this point on.
    */
-  app.post('/api/spaces/:space/connect-git', async (request) => {
+  app.post('/api/spaces/:space/connect-git', spaceInstanceAdminRoute, async (request) => {
     assertNotDemo('Connecting a space to a git repository');
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
@@ -805,7 +859,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** How many restricted pages would stay on the server if the space were connected to git: the number the "Connect git" confirmation shows. Instance admin only, like connecting itself. */
-  app.get('/api/spaces/:space/git/restricted-count', async (request) => {
+  app.get('/api/spaces/:space/git/restricted-count', spaceInstanceAdminRoute, async (request) => {
     session.requireCookieAuth(request);
     session.requireInstanceAdmin(request);
     const { space } = request.params as { space: string };
@@ -814,7 +868,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** Replaces or removes the https token of a connected space (contract: setSpaceGitTokenBodySchema). Same gate as connect-git. */
-  app.put('/api/spaces/:space/git/token', async (request, reply) => {
+  app.put('/api/spaces/:space/git/token', spaceMemberCookieRoute, async (request, reply) => {
     assertNotDemo("Changing a space's git token");
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
@@ -834,7 +888,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * (a content decision), so it is not instance-admin-only. Existing images
    * stay where they are — the mode only decides where NEW uploads go.
    */
-  app.put('/api/spaces/:space/asset-mode', async (request) => {
+  app.put('/api/spaces/:space/asset-mode', spaceMemberRoute, async (request) => {
     assertNotDemo('Changing where images are stored');
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'admin');
@@ -850,7 +904,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * (reading | live | source), or null to follow the instance default (FOLIO_NEW_PAGE_MODE). Space admin; the mode
    * only changes what the web app asks the editor to do, so it is token-usable like asset-mode.
    */
-  app.patch('/api/spaces/:space/new-page-mode', async (request) => {
+  app.patch('/api/spaces/:space/new-page-mode', spaceMemberRoute, async (request) => {
     assertNotDemo('Changing the default mode for new pages');
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'admin');
@@ -868,7 +922,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * A changed ignore list rescans the space before this answers
    * (storage.setSpaceScanSettings).
    */
-  app.patch('/api/spaces/:space/scan-settings', async (request) => {
+  app.patch('/api/spaces/:space/scan-settings', spaceMemberCookieRoute, async (request) => {
     assertNotDemo('Changing which files a space indexes');
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
@@ -880,7 +934,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { slug: space, pageCount: info.pageCount, scanIgnore: info.scanIgnore ?? [], lightFootprint: info.lightFootprint === true };
   });
 
-  app.post('/api/spaces/:space/assets', async (request, reply): Promise<UploadAssetResponse> => {
+  app.post('/api/spaces/:space/assets', spaceMemberRoute, async (request, reply): Promise<UploadAssetResponse> => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'editor');
     session.requireWriteScope(request);
@@ -928,7 +982,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * The global multipart size limit (server/index.ts: 50MB) already covers
    * this route — no separate raise needed.
    */
-  app.post('/api/spaces/:space/file', async (request, reply) => {
+  app.post('/api/spaces/:space/file', spaceMemberRoute, async (request, reply) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'editor');
     session.requireWriteScope(request);
@@ -937,6 +991,7 @@ export function registerRoutes(app: FastifyInstance): void {
     const parentPathField = file.fields.parentPath;
     const parentPathValue = !Array.isArray(parentPathField) && parentPathField?.type === 'field' ? parentPathField.value : undefined;
     const parentPath = typeof parentPathValue === 'string' ? parentPathValue : '';
+    await session.requireAgentWriteAllowed(request.authUser!, space, parentPath);
 
     // Name and magic-byte checks are shared with the replace route (filePages.ts).
     if (!/\.pdf$/i.test(file.filename) && !officeFormat(file.filename)) throw badRequest('expected a .pdf, .docx, .xlsx or .pptx file');
@@ -971,7 +1026,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * carry up to 8,000,000 base64 chars (a board with embedded images), which
    * Fastify's 1 MiB default would answer with a 413 before we ever looked at it.
    */
-  app.post('/api/pages', { bodyLimit: 10 * 1024 * 1024, preHandler: bindOfflineReaderAccount }, async (request, reply) => {
+  app.post('/api/pages', { bodyLimit: 10 * 1024 * 1024, preHandler: bindOfflineReaderAccount, ...clusterRoute({ kind: 'body', field: 'space' }, 'member') }, async (request, reply) => {
     const body = parseBody(createPageBodySchema, request.body);
     if (body.ydocState !== undefined && body.id === undefined) throw badRequest('ydocState requires id');
     await session.requireSpaceRole(request, body.space, 'editor');
@@ -1043,7 +1098,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * server/writingRules.ts). Space admins only — the same rule as any write into `.agent`. 409 when the space
    * already has the page. The starter text follows the caller's language.
    */
-  app.post('/api/spaces/:space/writing-rules', async (request, reply) => {
+  app.post('/api/spaces/:space/writing-rules', spaceMemberRoute, async (request, reply) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'admin');
     session.requireWriteScope(request);
@@ -1056,14 +1111,14 @@ export function registerRoutes(app: FastifyInstance): void {
     return meta;
   });
 
-  app.get('/api/pages/:id', { preHandler: bindOfflineReaderAccount }, async (request) => {
+  app.get('/api/pages/:id', { preHandler: bindOfflineReaderAccount, ...pageMemberRoute }, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     return buildPageDoc(entry, userViewer(request.authUser!));
   });
 
   /** Obsidian canvas: the parsed `.canvas` with its file cards resolved for this reader — the same object PageDoc.canvas carries (server/canvasView.ts). */
-  app.get('/api/pages/:id/canvas', async (request): Promise<CanvasPayload> => {
+  app.get('/api/pages/:id/canvas', pageMemberRoute, async (request): Promise<CanvasPayload> => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'canvas') throw badRequest('page is not a canvas');
@@ -1071,7 +1126,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** What "Convert to Folio board" would lose — read only, nothing is written (server/canvasToBoard.ts). */
-  app.get('/api/pages/:id/canvas/convert', async (request): Promise<CanvasConversionReport> => {
+  app.get('/api/pages/:id/canvas/convert', pageMemberRoute, async (request): Promise<CanvasConversionReport> => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'canvas') throw badRequest('page is not a canvas');
@@ -1082,7 +1137,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * "Convert to Folio board": a NEW board made from the canvas, in one commit by the caller; the canvas stays as it
    * is. Read the canvas, write where the board goes (editor+ on the space, like a copy).
    */
-  app.post('/api/pages/:id/canvas/convert', async (request, reply): Promise<CanvasConvertResult> => {
+  app.post('/api/pages/:id/canvas/convert', pageMemberRoute, async (request, reply): Promise<CanvasConvertResult> => {
     const { id } = request.params as { id: string };
     const body = parseBody(canvasConvertBodySchema, request.body ?? {});
     const entry = await session.requirePageRole(request, id, 'viewer');
@@ -1119,7 +1174,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * (grepped — there is no helmet/CSP middleware at all), so a same-origin
    * iframe embedding this URL already works with nothing to loosen.
    */
-  app.get('/api/pages/:id/file', async (request, reply) => {
+  app.get('/api/pages/:id/file', pageMemberRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'pdf' && entry.kind !== 'office') throw badRequest('page is not a pdf/office file');
@@ -1134,12 +1189,25 @@ export function registerRoutes(app: FastifyInstance): void {
       'Content-Disposition',
       `${download ? 'attachment' : 'inline'}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
     );
-    // Streamed straight from the working-tree file — this scope has no
-    // @fastify/static registered (unlike the separate /files/ scope in
-    // server/fileAccess.ts), so a plain read stream is the simplest way to
-    // avoid holding a 50MB+ file in memory.
-    await assertInsideOwnRepo(entry.absPath);
-    return reply.send(fsSync.createReadStream(entry.absPath));
+    // Streamed through spaceFs so active-active enforces ownership, ALS space context, and late-write validation.
+    let opened: Awaited<ReturnType<typeof spaceFs.createReadStream>>;
+    try {
+      opened = await spaceFs.createReadStream(entry.absPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' || code === 'ELOOP' || code === 'EISDIR' || code === 'ENOTDIR') throw notFound('page');
+      throw err;
+    }
+    if (reply.raw.destroyed || reply.raw.closed) {
+      opened.stream.destroy();
+      return;
+    }
+    if (opened.fh) {
+      reply.raw.once('close', () => {
+        if (!opened.stream.destroyed) opened.stream.destroy();
+      });
+    }
+    return reply.send(opened.stream);
   });
 
   /**
@@ -1151,7 +1219,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * so the previous version stays restorable from the page history. Editor+
    * (a viewer gets 403); not available through share links.
    */
-  app.post('/api/pages/:id/file', async (request) => {
+  app.post('/api/pages/:id/file', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'editor');
     session.requireWriteScope(request);
@@ -1170,7 +1238,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** The bytes of a file page as of one commit (download / preview of an older version). Viewer-level, like the current file. */
-  app.get('/api/pages/:id/history/:sha/file', async (request, reply) => {
+  app.get('/api/pages/:id/history/:sha/file', pageMemberRoute, async (request, reply) => {
     const { id, sha } = request.params as { id: string; sha: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'pdf' && entry.kind !== 'office') throw badRequest('page is not a pdf/office file');
@@ -1186,7 +1254,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return reply.send(revision.bytes);
   });
 
-  app.get('/api/pages/:id/access', async (request) => {
+  app.get('/api/pages/:id/access', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const role = await session.effectivePageRole(request.authUser!, entry);
@@ -1207,7 +1275,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * on a page the caller can't see: `role: null` IS the answer for that case
    * (the guest/share-token path is then the correct fallback), not an error.
    */
-  app.get('/api/pages/:id/my-role', { preHandler: bindOfflineReaderAccount }, async (request) => {
+  app.get('/api/pages/:id/my-role', { preHandler: bindOfflineReaderAccount, ...noneRoute }, async (request) => {
     const { id } = request.params as { id: string };
     // An unknown id answers like a hidden page (`role: null`), never 404, so this is no existence probe.
     const entry = await storage.getEntry(id);
@@ -1220,7 +1288,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * storage.findMovedPage) - the app follows it instead of showing a dead end. 404 for anything the caller could not
    * open anyway, so it reveals nothing a 404 would not.
    */
-  app.get('/api/spaces/:space/moved-page/:id', async (request) => {
+  app.get('/api/spaces/:space/moved-page/:id', spaceMemberRoute, async (request) => {
     const { space, id } = request.params as { space: string; id: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const moved = await storage.findMovedPage(space, id);
@@ -1233,7 +1301,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * a recorded grant: a space `viewer` membership if they have no role, plus a `viewer` grant on every restriction of
    * the page's chain they do not pass — all audited as `access.self_grant`). Instance admins only, cookie session.
    */
-  app.post('/api/pages/:id/access/self-grant', async (request) => {
+  app.post('/api/pages/:id/access/self-grant', clusterRoute({ kind: 'page', param: 'id' }, 'instance-admin', true), async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing page permissions');
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
@@ -1244,7 +1312,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return pageAccess.selfGrantPageAccess(request.authUser!, entry);
   });
 
-  app.put('/api/pages/:id/access', async (request) => {
+  app.put('/api/pages/:id/access', pageMemberCookieRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing page permissions');
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -1258,7 +1326,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return pageAccess.getInfo(request.authUser!, entry, role!);
   });
 
-  app.put('/api/pages/:id', async (request, reply) => {
+  app.put('/api/pages/:id', pageMemberRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(updatePageBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -1412,7 +1480,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.post('/api/pages/:id/move', async (request) => {
+  app.post('/api/pages/:id/move', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const body = parseBody(movePageBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -1430,7 +1498,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.post('/api/pages/:id/copy', async (request, reply) => {
+  app.post('/api/pages/:id/copy', clusterRoute({ kind: 'body', field: 'toSpace' }, 'member'), async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(copyPageBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'viewer');
@@ -1440,9 +1508,44 @@ export function registerRoutes(app: FastifyInstance): void {
     if (request.tokenScopes !== undefined) await proposals.assertTokenMayWriteDirect(body.toSpace, 'copying a page into this space');
 
     gitSync.recordEditor(body.toSpace, { name: request.authUser!.name, email: request.authUser!.email });
-    // What this caller may not take along (pages page access hides from them, their private files, .agent) and whose the restricted copies become.
-    const scope = await resolveCopyScope(request.authUser!, entry, body.includeChildren);
-    const result = await storage.copyPage(id, body.toSpace, body.toParentPath, await liveCopyContent(entry), body.includeChildren, scope);
+    let result: PageMeta;
+    if (entry.space !== body.toSpace && cluster.clusterConfig()?.mode === 'active-active') {
+      const transport = getInternalRpcTransport();
+      let payload;
+      if (transport) {
+        const sourceTarget = await resolveSpaceExecutionTarget(entry.space, transport);
+        if (sourceTarget.kind === 'remote') {
+          const rpcActor: SerializedRpcActor = request.tokenId
+            ? { authKind: 'pat', userId: request.authUser!.id, tokenId: request.tokenId }
+            : serializeSessionActor(request.authUser!.id);
+          payload = await fetchCrossSpaceCopyPayload({
+            sourceSpace: entry.space,
+            pageId: id,
+            includeChildren: body.includeChildren,
+            actor: rpcActor,
+            transport,
+          });
+        } else {
+          payload = await runWithSpaceContext(
+            { kind: 'space', space: entry.space, term: sourceTarget.term, generation: sourceTarget.generation },
+            () => collectCrossSpaceCopyPayload(entry, request.authUser!, body.includeChildren),
+          );
+        }
+      } else {
+        const srcLease = cluster.getHeldLease(entry.space);
+        payload = srcLease
+          ? await runWithSpaceContext(
+              { kind: 'space', space: entry.space, term: srcLease.term, generation: srcLease.generation },
+              () => collectCrossSpaceCopyPayload(entry, request.authUser!, body.includeChildren),
+            )
+          : await collectCrossSpaceCopyPayload(entry, request.authUser!, body.includeChildren);
+      }
+      result = await materializeCrossSpaceCopy(payload, body.toSpace, body.toParentPath, request.authUser!.id);
+    } else {
+      // What this caller may not take along (pages page access hides from them, their private files, .agent) and whose the restricted copies become.
+      const scope = await resolveCopyScope(request.authUser!, entry, body.includeChildren);
+      result = await storage.copyPage(id, body.toSpace, body.toParentPath, await liveCopyContent(entry), body.includeChildren, scope);
+    }
     const after = snapshotPageChange(await storage.requireEntry(result.id));
     await recordPageChange(request.authUser!.id, 'page.copy', result.id, body.toSpace, undefined, after);
     gitSync.noteActivity(body.toSpace);
@@ -1455,13 +1558,13 @@ export function registerRoutes(app: FastifyInstance): void {
    * subtree included — see storage.duplicatePage. The same gates as /copy with
    * the destination filled in: read the source, write where it sits.
    */
-  app.post('/api/pages/:id/duplicate', async (request, reply) => {
+  app.post('/api/pages/:id/duplicate', pageMemberRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(duplicatePageBodySchema, request.body ?? {});
     const entry = await session.requirePageRole(request, id, 'viewer');
     await session.requireSpaceRole(request, entry.space, 'editor');
     session.requireWriteScope(request);
-    await session.requireAgentWriteAllowed(request.authUser!, entry.space, storage.duplicateParentPath(entry));
+    await session.requireAgentWriteAllowed(request.authUser!, entry.space, storage.normalizeDirParam(storage.duplicateParentPath(entry)));
 
     gitSync.recordEditor(entry.space, { name: request.authUser!.name, email: request.authUser!.email });
     const scope = await resolveCopyScope(request.authUser!, entry, true);
@@ -1478,7 +1581,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * space's `_templates/` folder — any kind, its subpages along — copied under
    * `parentPath`, its documents' {{date}}/{{author}}/{{title}} filled in.
    */
-  app.post('/api/pages/from-template', async (request, reply) => {
+  app.post('/api/pages/from-template', clusterRoute({ kind: 'body', field: 'space' }, 'member'), async (request, reply) => {
     const body = parseBody(createFromTemplateBodySchema, request.body);
     const user = request.authUser!;
     const template = await session.requirePageRole(request, body.templateId, 'viewer');
@@ -1508,7 +1611,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** "Use as template": the page copied into the space's `_templates/` folder (title kept). The same gates as /duplicate, the destination being `_templates`. */
-  app.post('/api/pages/:id/make-template', async (request, reply) => {
+  app.post('/api/pages/:id/make-template', pageMemberRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(makeTemplateBodySchema, request.body ?? {});
     const user = request.authUser!;
@@ -1530,7 +1633,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.post('/api/pages/:id/rename', async (request) => {
+  app.post('/api/pages/:id/rename', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const body = parseBody(renamePageBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -1561,7 +1664,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * (collab.renamePageSlug -> storage.renamePageSlug -> storage.validateSlug
    * throws before anything on disk moves).
    */
-  app.post('/api/pages/:id/slug', async (request) => {
+  app.post('/api/pages/:id/slug', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const body = parseBody(renamePageSlugBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -1576,7 +1679,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.delete('/api/pages/:id', async (request) => {
+  app.delete('/api/pages/:id', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'editor');
     assertDemoAgentRootIntact(request.authUser!, entry.relPath, 'Deleting the .agent folder');
@@ -1591,7 +1694,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
-  app.get('/api/pages/:id/backlinks', async (request) => {
+  app.get('/api/pages/:id/backlinks', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     // viewer+ on the TARGET; the SOURCES are filtered in SQL (accessSql.ts, search's rules) so a source page the
     // caller can't read never leaks its title/existence. One entry per link, with its syntax/fragment/line/context.
@@ -1601,7 +1704,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** Graph view: the neighbourhood of a page — `?depth=1..3&direction=both|in|out` plus the space route's options. */
-  app.get('/api/pages/:id/graph', async (request) => {
+  app.get('/api/pages/:id/graph', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const q = request.query as Record<string, unknown>;
@@ -1615,7 +1718,7 @@ export function registerRoutes(app: FastifyInstance): void {
   });
 
   /** Index v2: the page's headings, ^blocks, tags, front matter, typed links and visible backlink count (PageMetadata). */
-  app.get('/api/pages/:id/meta', async (request) => {
+  app.get('/api/pages/:id/meta', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const meta: PageMetadata = await indexRead.getPageMetadata(entry, userViewer(request.authUser!));
@@ -1628,7 +1731,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * (requirePageRole: `.agent` for admins only, a restricted page for its granted people). 400 for a non-document
    * or a `depth` outside 1..EMBED_MAX_DEPTH, 404 `fragment not found`.
    */
-  app.get('/api/pages/:id/embed', async (request): Promise<EmbedPayload> => {
+  app.get('/api/pages/:id/embed', pageMemberRoute, async (request): Promise<EmbedPayload> => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     parseEmbedDepth(queryString(request.query, 'depth'));
@@ -1644,7 +1747,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * own space, same gate as /backlinks next to it; the subtree never crosses
    * into another space, so there is nothing further to filter.
    */
-  app.get('/api/pages/:id/subtree', async (request) => {
+  app.get('/api/pages/:id/subtree', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const depth = storage.clampSubtreeDepth(queryString(request.query, 'depth'));
@@ -1652,20 +1755,20 @@ export function registerRoutes(app: FastifyInstance): void {
     return { children };
   });
 
-  app.get('/api/pages/:id/history', async (request) => {
+  app.get('/api/pages/:id/history', pageMemberRoute, async (request) => {
     const { id } = request.params as { id: string };
     await session.requirePageRole(request, id, 'viewer');
     const history: PageHistoryEntry[] = await gitSync.getPageHistory(id);
     return { history };
   });
 
-  app.get('/api/pages/:id/history/:sha', async (request) => {
+  app.get('/api/pages/:id/history/:sha', pageMemberRoute, async (request) => {
     const { id, sha } = request.params as { id: string; sha: string };
     await session.requirePageRole(request, id, 'viewer');
     return gitSync.getPageAtSha(id, sha);
   });
 
-  app.post('/api/pages/:id/restore/:sha', async (request) => {
+  app.post('/api/pages/:id/restore/:sha', pageMemberRoute, async (request) => {
     const { id, sha } = request.params as { id: string; sha: string };
     const entry = await session.requirePageRole(request, id, 'editor');
     session.requireWriteScope(request);
@@ -1739,7 +1842,7 @@ export function registerRoutes(app: FastifyInstance): void {
   // outside any PAT scope and under a different audit identity). Same
   // reasoning as the invite routes below — security review F-03 found a
   // `scopes: ['read']` token of an editor reading back live edit URLs here.
-  app.get('/api/pages/:id/shares', async (request) => {
+  app.get('/api/pages/:id/shares', pageMemberCookieRoute, async (request) => {
     const { id } = request.params as { id: string };
     session.requireCookieAuth(request);
     await session.requirePageRole(request, id, 'editor');
@@ -1747,7 +1850,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { shares: list };
   });
 
-  app.post('/api/pages/:id/shares', async (request, reply) => {
+  app.post('/api/pages/:id/shares', pageMemberCookieRoute, async (request, reply) => {
     assertNotDemo('Creating a share link');
     const { id } = request.params as { id: string };
     session.requireCookieAuth(request);
@@ -1767,7 +1870,7 @@ export function registerRoutes(app: FastifyInstance): void {
    * and it answers with the live URL of every link of the page, so it needs what listing and creating need: a CURRENT
    * editor role. Having created the link once is not enough (revoking one's own link, below, only takes access away).
    */
-  app.patch('/api/shares/:id', async (request) => {
+  app.patch('/api/shares/:id', shareIdCookieRoute, async (request) => {
     const { id } = request.params as { id: string };
     session.requireCookieAuth(request);
     const body = parseBody(updateShareLinkBodySchema, request.body);
@@ -1781,7 +1884,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { shares: list };
   });
 
-  app.delete('/api/shares/:id', async (request) => {
+  app.delete('/api/shares/:id', shareIdCookieRoute, async (request) => {
     const { id } = request.params as { id: string };
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
@@ -1808,7 +1911,7 @@ export function registerRoutes(app: FastifyInstance): void {
   // Exactly the reasoning /api/me/tokens and /api/me/git-credentials already
   // use (auth/routes.ts). QA-3 found `GET /api/invites` returning live invite
   // URLs to a `scopes: ['read']` token.
-  app.get('/api/invites', async (request) => {
+  app.get('/api/invites', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const list: InviteInfo[] = user.isAdmin
@@ -1817,7 +1920,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { invites: list };
   });
 
-  app.post('/api/invites', async (request, reply) => {
+  app.post('/api/invites', noneRoute, async (request, reply) => {
     assertNotDemo('Creating an invite');
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
@@ -1851,7 +1954,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return created;
   });
 
-  app.delete('/api/invites/:id', async (request) => {
+  app.delete('/api/invites/:id', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Revoking an invite');
     const { id } = request.params as { id: string };
     session.requireCookieAuth(request);
@@ -1869,7 +1972,7 @@ export function registerRoutes(app: FastifyInstance): void {
 
   // --- Confluence import (round 12) ---------------------------------------
 
-  app.post('/api/import/confluence', async (request, reply) => {
+  app.post('/api/import/confluence', clusterRoute({ kind: 'confluenceImport' }, 'none'), async (request, reply) => {
     assertNotDemo('Importing from Confluence');
     session.requireWriteScope(request);
     const user = request.authUser!;
@@ -1926,22 +2029,22 @@ export function registerRoutes(app: FastifyInstance): void {
     return job;
   });
 
-  app.get('/api/import/jobs/:id', async (request) => {
+  app.get('/api/import/jobs/:id', noneRoute, async (request) => {
     const { id } = request.params as { id: string };
     const user = request.authUser!;
-    const owner = confluenceImport.getJobOwner(id);
+    const owner = await confluenceImport.getJobOwner(id);
     if (owner === undefined) throw notFound('import job');
     // Same "creator or instance admin" pattern as shares/invites revocation —
     // a job in progress carries page titles from the source wiki (never the
     // auth token, which is stripped everywhere an error message is built),
     // but titles alone are still someone's content and not public.
     if (owner !== user.id && !user.isAdmin) throw forbidden('only the job\'s owner or an instance admin can view it');
-    return confluenceImport.getJob(id);
+    return await confluenceImport.getJob(id);
   });
 
   // --- Search / resolve ---------------------------------------------------
 
-  app.get('/api/search', async (request) => {
+  app.get('/api/search', noneRoute, async (request) => {
     const user = request.authUser!;
     const q = queryString(request.query, 'q');
     const spaceParam = queryString(request.query, 'space');
@@ -1958,7 +2061,7 @@ export function registerRoutes(app: FastifyInstance): void {
     return { hits };
   });
 
-  app.get('/api/resolve', async (request) => {
+  app.get('/api/resolve', noneRoute, async (request) => {
     const space = queryString(request.query, 'space');
     const path = queryString(request.query, 'path');
     // QA-3: an EMPTY path means "the root of this space" and is a legitimate ask —
@@ -1980,7 +2083,8 @@ export function registerRoutes(app: FastifyInstance): void {
  * here ever touches a space-level or instance-level permission.
  */
 export function registerPublicShareRoutes(app: FastifyInstance): void {
-  app.get('/api/share/:token', async (request, reply): Promise<SharedPagePayload> => {
+  const shareRoute = clusterRoute({ kind: 'share', param: 'token' }, 'capability');
+  app.get('/api/share/:token', shareRoute, async (request, reply): Promise<SharedPagePayload> => {
     const { token } = request.params as { token: string };
     // R23 tail (child navigation): resolveShareScope instead of the old
     // resolveShareToken + getEntry pair — same resolve path (revoked/unknown/
@@ -2084,7 +2188,7 @@ export function registerPublicShareRoutes(app: FastifyInstance): void {
    * target outside the share's scope stays as written (and 403s as before). The page is the token's own or, with
    * includeChildren, a member of its collected set - any other id is the same 404 as an unknown token.
    */
-  app.get('/api/share/:token/links', async (request, reply): Promise<PublicPageLinks> => {
+  app.get('/api/share/:token/links', shareRoute, async (request, reply): Promise<PublicPageLinks> => {
     const { token } = request.params as { token: string };
     const scope = await resolveShareScope(token);
     if (!scope) throw notFound('share link');
@@ -2109,7 +2213,7 @@ export function registerPublicShareRoutes(app: FastifyInstance): void {
   // connection before this round; kept working here for compatibility either
   // way), but now goes through writeBoardSvgLiveAware so it never diverges
   // from a room the same board might have open concurrently.
-  app.put('/api/share/:token/board', async (request) => {
+  app.put('/api/share/:token/board', shareRoute, async (request) => {
     const { token } = request.params as { token: string };
     const share = await shares.resolveShareToken(token);
     // Deliberately 404 (not 403) for a real-but-view-mode token too — a public
@@ -2138,7 +2242,8 @@ export function registerPublicShareRoutes(app: FastifyInstance): void {
  * screen can render a helpful message instead of a generic error page.
  */
 export function registerPublicInviteRoutes(app: FastifyInstance): void {
-  app.get('/api/invite/:token', async (request): Promise<InvitePublicInfo> => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/invite/:token', noneRoute, async (request): Promise<InvitePublicInfo> => {
     const { token } = request.params as { token: string };
     const invite = await invites.getInviteByToken(token);
     const reason = invites.invalidReason(invite);
@@ -2163,7 +2268,7 @@ export function registerPublicInviteRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.post('/api/invite/:token/accept', async (request, reply): Promise<AuthState> => {
+  app.post('/api/invite/:token/accept', noneRoute, async (request, reply): Promise<AuthState> => {
     // Same limiter as login (DEV-PLAN: "rate limit as for login") — this endpoint
     // creates accounts from an unauthenticated request, at least as attractive
     // a target for brute-forcing/enumeration as login itself.

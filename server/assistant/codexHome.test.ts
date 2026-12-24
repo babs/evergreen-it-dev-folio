@@ -1,9 +1,22 @@
 /** The private directory, the lock and the environment of the Codex CLI: no network, no database, no real CLI. */
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildCodexChildEnv, cleanupCodexRunRoot, createCodexRunDirs, parseChatgptAuthJson, withCodexAuth, withCodexUserLock, type CodexAuthStore } from './codexHome.js';
+import * as cluster from '../cluster/index.js';
+import type { ClusterConfig } from '../cluster/config.js';
+import { resolveConversationWorkspace } from './workspace.js';
+import {
+  buildCodexChildEnv,
+  cleanupCodexRunRoot,
+  CODEX_RUN_ROOT,
+  createCodexRunDirs,
+  parseChatgptAuthJson,
+  resolveCodexRunRoot,
+  withCodexAuth,
+  withCodexUserLock,
+  type CodexAuthStore,
+} from './codexHome.js';
 
 const jwt = (payload: object): string => `h.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.s`;
 const chatgptAuth = (extra: object = {}): string => JSON.stringify({
@@ -198,5 +211,84 @@ describe('leftovers', () => {
     await writeFile(path.join(dirs.home, 'auth.json'), chatgptAuth());
     await cleanupCodexRunRoot(base);
     await expect(stat(base)).rejects.toThrow();
+  });
+
+  it('in active-active mode, each pod uses a pod-local root outside data/ so another pod boot never deletes an active run', async () => {
+    const prevEnvRoot = process.env.CODEX_RUN_ROOT;
+    const prevMode = process.env.FOLIO_CLUSTER_MODE;
+    const prevAdv = process.env.FOLIO_CLUSTER_ADVERTISE_ADDR;
+    const makeCfg = (advertiseAddr: string): ClusterConfig => ({
+      mode: 'active-active',
+      leaseTtlMs: 10_000,
+      renewIntervalMs: 3_000,
+      leaseMarginMs: 1_500,
+      handoverTimeoutMs: 25_000,
+      mountCheck: 'off',
+      codeVersion: '0.4.14',
+      secretFingerprint: 'fp',
+      internalPort: 4871,
+      internalBind: '127.0.0.1',
+      advertiseAddr,
+      mtls: null,
+      publicUrl: 'https://wiki.example.com',
+      trustProxyCidrs: ['127.0.0.1/32'],
+      internalAllowlist: [],
+      allowGitSsh: false,
+      trustOperatorProxyDns: false,
+      pdfMaxConcurrent: 2,
+    });
+
+    delete process.env.CODEX_RUN_ROOT;
+    delete process.env.FOLIO_CLUSTER_MODE;
+    delete process.env.FOLIO_CLUSTER_ADVERTISE_ADDR;
+
+    let podARoot = '';
+    let podBRoot = '';
+    const sharedSentinelDir = path.join(CODEX_RUN_ROOT, `sentinel-${process.pid}-${Date.now()}`);
+    const sharedSentinelFile = path.join(sharedSentinelDir, 'auth.json');
+    try {
+      await mkdir(sharedSentinelDir, { recursive: true });
+      await writeFile(sharedSentinelFile, chatgptAuth());
+
+      cluster.configureCluster(makeCfg('https://pod-a.acme.example:4871'));
+      podARoot = resolveCodexRunRoot();
+      expect(podARoot).not.toBe(CODEX_RUN_ROOT);
+      expect(podARoot.startsWith(tmpdir())).toBe(true);
+      const podARun = await createCodexRunDirs();
+      await writeFile(path.join(podARun.home, 'auth.json'), chatgptAuth());
+
+      // Pod B boots and runs cleanupCodexRunRoot(): must neither touch shared data/ nor Pod A's active run.
+      cluster.configureCluster(makeCfg('https://pod-b.acme.example:4871'));
+      podBRoot = resolveCodexRunRoot();
+      expect(podBRoot).not.toBe(podARoot);
+      await cleanupCodexRunRoot();
+
+      await expect(stat(sharedSentinelFile)).resolves.toBeDefined();
+      await expect(stat(path.join(podARun.home, 'auth.json'))).resolves.toBeDefined();
+
+      // Pod A restarts and runs cleanupCodexRunRoot(): cleans up its own leftover run directory.
+      cluster.configureCluster(makeCfg('https://pod-a.acme.example:4871'));
+      await cleanupCodexRunRoot();
+      await expect(stat(podARoot)).rejects.toThrow();
+      await expect(stat(sharedSentinelFile)).resolves.toBeDefined();
+
+      // Cursor conversation workspace path stays identical across pods/addresses so resume matches cwd.
+      cluster.configureCluster(makeCfg('https://pod-a.acme.example:4871'));
+      const wsPodA = resolveConversationWorkspace('user-1', 'conv-1');
+      cluster.configureCluster(makeCfg('https://pod-b.acme.example:4871'));
+      const wsPodB = resolveConversationWorkspace('user-1', 'conv-1');
+      expect(wsPodB).toBe(wsPodA);
+    } finally {
+      cluster.configureCluster(null);
+      if (prevEnvRoot === undefined) delete process.env.CODEX_RUN_ROOT;
+      else process.env.CODEX_RUN_ROOT = prevEnvRoot;
+      if (prevMode === undefined) delete process.env.FOLIO_CLUSTER_MODE;
+      else process.env.FOLIO_CLUSTER_MODE = prevMode;
+      if (prevAdv === undefined) delete process.env.FOLIO_CLUSTER_ADVERTISE_ADDR;
+      else process.env.FOLIO_CLUSTER_ADVERTISE_ADDR = prevAdv;
+      if (podARoot) await rm(podARoot, { recursive: true, force: true }).catch(() => undefined);
+      if (podBRoot) await rm(podBRoot, { recursive: true, force: true }).catch(() => undefined);
+      await rm(sharedSentinelDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });

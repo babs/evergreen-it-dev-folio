@@ -8,6 +8,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docx-img-'));
 vi.mock('../storage.js', () => ({ getSpaceDir: () => dir }));
 
+const rasterizeSvg = vi.fn<(svg: string) => Promise<Buffer | null>>(async () => null);
+vi.mock('./pdf.js', () => ({ rasterizeSvg: (svg: string) => rasterizeSvg(svg) }));
+
+const { HttpError } = await import('../errors.js');
 const { renderDocx } = await import('./docx.js');
 
 function png(w: number, h: number): Buffer {
@@ -37,6 +41,7 @@ describe('DOCX images', () => {
     fs.writeFileSync(path.join(dir, 'a.png'), png(400, 200));
     fs.writeFileSync(path.join(dir, 'b.jpg'), jpg);
     fs.writeFileSync(path.join(dir, 'c.gif'), gif);
+    fs.writeFileSync(path.join(dir, 'board.excalidraw.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
     fs.writeFileSync(path.join(dir, 'd.avif'), Buffer.from('not decodable'));
   });
   afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -64,5 +69,17 @@ describe('DOCX images', () => {
     expect(mixed.xml).not.toContain('<w:drawing>');
     const remote = await docx('text ![r](https://example.org/x.png) more');
     expect(remote.xml).toContain('[image: r]');
+  });
+
+  it('answers 503 instead of a document with placeholders when no render slot came free', async () => {
+    const markdown = `text ![Board](${url('board.excalidraw.svg')}) more`;
+    rasterizeSvg.mockRejectedValueOnce(new HttpError(503, 'PDF export slots are currently busy, try again shortly', 'pdf_export_busy'));
+    await expect(docx(markdown)).rejects.toMatchObject({ status: 503, code: 'pdf_export_busy' });
+
+    // Any other rendering failure still costs only its picture.
+    rasterizeSvg.mockRejectedValueOnce(new Error('broken svg'));
+    expect((await docx(markdown)).xml).not.toContain('<w:drawing>');
+    rasterizeSvg.mockResolvedValueOnce(png(80, 40));
+    expect((await docx(markdown)).xml).toContain('<w:drawing>');
   });
 });

@@ -34,7 +34,9 @@
  * This module is pure (no I/O besides the optional file-head helper) so both
  * the `/a/...` asset route and the repository `/files/...` handler can call it.
  */
-import * as fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import * as spaceFs from './cluster/spaceFs.js';
 
 /** Opening an SVG directly: no script, no network, opaque origin. Images in `<img>` are unaffected. */
 export const SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
@@ -226,33 +228,44 @@ export function serveHeaders(filename: string, data: Buffer, truncated = false):
 }
 
 /**
- * Same as `serveHeaders` for a file on disk, reading only its first bytes —
- * for handlers that stream the file (e.g. `reply.sendFile`) instead of
- * holding it in memory. Returns null when the path is not a readable regular
- * file (missing, a directory, ...): set no headers then and let the caller's
- * own not-found handling answer.
- *
- * WITH `reply.sendFile` apply the result in an `onSend` hook, not before the
- * call: @fastify/static chooses Content-Type from the extension itself and
- * overwrites anything set earlier (verified in safeServe.test.ts — a `.html`
- * file still went out as text/html).
+ * Computes safe serving headers by reading only the leading sniff window from
+ * an already-open, validated `FileHandle` (zero TOCTOU between sniffing and
+ * streaming). Returns null only when `stat` is not a regular file; callers'
+ * errors (including DB/lease/ownership errors) propagate.
+ */
+export async function serveHeadersForHandle(
+  fh: FileHandle,
+  stat: Stats,
+  filename: string,
+): Promise<Record<string, string> | null> {
+  if (!stat.isFile()) return null;
+  if (stat.size === 0) return serveHeaders(filename, Buffer.alloc(0), false);
+  const head = Buffer.alloc(Math.min(stat.size, SNIFF_WINDOW));
+  const { bytesRead } = await fh.read(head, 0, head.length, 0);
+  return serveHeaders(filename, head.subarray(0, bytesRead), stat.size > bytesRead);
+}
+
+/**
+ * Convenience wrapper over `spaceFs.openRead` + `serveHeadersForHandle` for
+ * callers that only have a path. Returns null when the path is missing or not
+ * a regular file; DB, lease, and ownership errors always propagate.
  */
 export async function serveHeadersForPath(absPath: string, filename: string): Promise<Record<string, string> | null> {
-  let handle: fs.FileHandle;
+  let opened: { fh: FileHandle; stat: Stats };
   try {
-    handle = await fs.open(absPath, 'r');
-  } catch {
-    return null;
+    opened = await spaceFs.openRead(absPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ELOOP' || code === 'EINVAL') return null;
+    throw err;
   }
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) return null;
-    const head = Buffer.alloc(Math.min(stat.size, SNIFF_WINDOW));
-    const { bytesRead } = await handle.read(head, 0, head.length, 0);
-    return serveHeaders(filename, head.subarray(0, bytesRead), stat.size > bytesRead);
-  } catch {
-    return null;
+    return await serveHeadersForHandle(opened.fh, opened.stat, filename);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return null;
+    throw err;
   } finally {
-    await handle.close().catch(() => {});
+    await opened.fh.close().catch(() => {});
   }
 }

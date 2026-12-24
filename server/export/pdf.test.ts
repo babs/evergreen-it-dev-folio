@@ -7,14 +7,18 @@
  * production image installs one, a dev box may not have one, and a test that
  * quietly asserts nothing would be worse than no test at all.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { encodeScenePayload } from '../confluenceWhiteboard.js';
 import * as authStore from '../auth/store.js';
+import { configureCluster } from '../cluster/index.js';
+import type { ClusterConfig } from '../cluster/config.js';
+import { getPool } from '../db/pool.js';
 import { setUpTestSchema, deleteTestSpace, allowDelete } from '../db/testSchema.js';
+import { HttpError } from '../errors.js';
 import * as storage from '../storage.js';
 import { singlePage } from './collect.js';
 import { assembleMarkdown } from './markdown.js';
-import { closeBrowser, findChromium, isChromiumAvailable, renderPdf } from './pdf.js';
+import { acquirePdfSlot, allowRemoteAssets, closeBrowser, clusterSlotWaitMs, findChromium, isChromiumAvailable, renderPdf } from './pdf.js';
 import { buildPrintDocument, markdownToHtml } from './print.js';
 
 const BASE = 'https://folio.example.com';
@@ -219,5 +223,231 @@ describe('R23 export — print document + PDF', () => {
       expect(png).not.toBeNull();
       expect(png!.subarray(1, 4).toString('latin1')).toBe('PNG');
     }, 120_000);
+  });
+
+  describe('cluster-wide PDF concurrency slots & remote asset lock (010-AC3, 010-AC11)', () => {
+    const makeClusterCfg = (pdfMaxConcurrent = 2): ClusterConfig => ({
+      mode: 'active-active',
+      leaseTtlMs: 10_000,
+      renewIntervalMs: 3_000,
+      leaseMarginMs: 1_500,
+      handoverTimeoutMs: 25_000,
+      mountCheck: 'off',
+      codeVersion: '0.0.0-test',
+      secretFingerprint: '1'.repeat(64),
+      internalPort: 4872,
+      internalBind: '0.0.0.0',
+      advertiseAddr: '10.0.0.1:4872',
+      mtls: null,
+      publicUrl: 'https://folio.example.com',
+      trustProxyCidrs: ['10.0.0.0/8'],
+      internalAllowlist: [],
+      allowGitSsh: false,
+      trustOperatorProxyDns: false,
+      pdfMaxConcurrent,
+    });
+
+    afterEach(() => {
+      configureCluster(null);
+      delete process.env.EXPORT_ALLOW_REMOTE_ASSETS;
+      delete process.env.EXPORT_PDF_SLOT_WAIT_MS;
+    });
+
+    it('never enables EXPORT_ALLOW_REMOTE_ASSETS in cluster mode, while preserving off mode (010-AC3, 010-AC11)', () => {
+      process.env.EXPORT_ALLOW_REMOTE_ASSETS = '1';
+      configureCluster(null);
+      expect(allowRemoteAssets()).toBe(true);
+
+      configureCluster(makeClusterCfg());
+      expect(allowRemoteAssets()).toBe(false);
+
+      configureCluster({ ...makeClusterCfg(), mode: 'hot-standby' });
+      expect(allowRemoteAssets()).toBe(false);
+    });
+
+    it('enforces max 1 local render per pod and cluster-wide schema-scoped PG advisory lock slots with 503 Retry-After (010-AC3)', async () => {
+      configureCluster(makeClusterCfg(2));
+      process.env.EXPORT_PDF_SLOT_WAIT_MS = '300';
+
+      // 1. Local max 1 concurrent render per pod: a second call on this pod gets 503 Retry-After once its wait is over.
+      const releaseFirst = await acquirePdfSlot();
+      try {
+        await expect(acquirePdfSlot()).rejects.toMatchObject({ status: 503, retryAfter: 5 });
+      } finally {
+        await releaseFirst();
+      }
+
+      // 2. Cluster-wide cap via schema-scoped PG session advisory locks: another pod holds both slots 0 and 1.
+      const holderA = await getPool().connect();
+      const holderB = await getPool().connect();
+      const lockSql = "SELECT pg_try_advisory_lock(hashtextextended('folio-pdf-slot:' || $1 || ':' || COALESCE(current_schema(), ''), 0)) AS ok";
+      const unlockSql = "SELECT pg_advisory_unlock(hashtextextended('folio-pdf-slot:' || $1 || ':' || COALESCE(current_schema(), ''), 0))";
+      try {
+        expect((await holderA.query<{ ok: boolean }>(lockSql, ['0'])).rows[0]?.ok).toBe(true);
+        expect((await holderB.query<{ ok: boolean }>(lockSql, ['1'])).rows[0]?.ok).toBe(true);
+
+        // All 2 cluster slots are held by peers -> fails with 503 Retry-After.
+        let caught: unknown;
+        try {
+          await acquirePdfSlot();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(HttpError);
+        expect((caught as HttpError).status).toBe(503);
+        expect((caught as HttpError).retryAfter).toBe(5);
+
+        // Once peer B releases slot 1, this pod acquires slot 1 and releases it cleanly.
+        await holderB.query(unlockSql, ['1']);
+        const releaseSecond = await acquirePdfSlot();
+        // While held by this pod, peer B cannot steal slot 1.
+        expect((await holderB.query<{ ok: boolean }>(lockSql, ['1'])).rows[0]?.ok).toBe(false);
+        await releaseSecond();
+        // After release, peer B can acquire slot 1 again.
+        expect((await holderB.query<{ ok: boolean }>(lockSql, ['1'])).rows[0]?.ok).toBe(true);
+        await holderB.query(unlockSql, ['1']);
+      } finally {
+        await holderA.query(unlockSql, ['0']).catch(() => {});
+        await holderB.query(unlockSql, ['1']).catch(() => {});
+        holderA.release();
+        holderB.release();
+      }
+    });
+
+    it('waits for a slot, in arrival order on this pod and across pods, before giving up', async () => {
+      configureCluster(makeClusterCfg(1));
+      process.env.EXPORT_PDF_SLOT_WAIT_MS = '3000';
+
+      const first = await acquirePdfSlot();
+      const order: number[] = [];
+      const waiters = [1, 2, 3].map(async (n) => {
+        const release = await acquirePdfSlot();
+        order.push(n);
+        await release();
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(order).toEqual([]);
+      await first();
+      await Promise.all(waiters);
+      expect(order).toEqual([1, 2, 3]);
+
+      // Another pod holds the only cluster-wide slot for a while.
+      const peer = await getPool().connect();
+      const slot = "hashtextextended('folio-pdf-slot:0:' || COALESCE(current_schema(), ''), 0)";
+      try {
+        await peer.query(`SELECT pg_advisory_lock(${slot})`);
+        const pending = acquirePdfSlot();
+        setTimeout(() => void peer.query(`SELECT pg_advisory_unlock(${slot})`), 200);
+        await (await pending)();
+      } finally {
+        peer.release();
+      }
+    });
+
+    it('an unusable EXPORT_PDF_SLOT_WAIT_MS falls back to 30 s', () => {
+      for (const raw of ['30s', '-5', 'NaN', 'Infinity', '0', '']) {
+        process.env.EXPORT_PDF_SLOT_WAIT_MS = raw;
+        expect(clusterSlotWaitMs()).toBe(30_000);
+      }
+      process.env.EXPORT_PDF_SLOT_WAIT_MS = '1500';
+      expect(clusterSlotWaitMs()).toBe(1_500);
+    });
+
+    it('past its budget an export neither tries again nor keeps a slot that came too late', async () => {
+      configureCluster(makeClusterCfg(1));
+      process.env.EXPORT_PDF_SLOT_WAIT_MS = '300';
+      const pool = getPool();
+      const slot = "hashtextextended('folio-pdf-slot:0:' || COALESCE(current_schema(), ''), 0)";
+      const peer = await pool.connect();
+      const connect = pool.connect.bind(pool) as () => ReturnType<typeof pool.connect>;
+      let checkoutMs = 0;
+      const starts: number[] = [];
+      const spy = vi.spyOn(pool, 'connect').mockImplementation((async () => {
+        starts.push(performance.now());
+        const client = await connect();
+        await new Promise((r) => setTimeout(r, checkoutMs));
+        return client;
+      }) as never);
+      try {
+        // The slot is taken, and a busy process wakes the export up after its budget: no second attempt.
+        await peer.query(`SELECT pg_advisory_lock(${slot})`);
+        process.env.EXPORT_PDF_SLOT_WAIT_MS = '200';
+        const late = acquirePdfSlot();
+        setTimeout(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200), 100);
+        await expect(late).rejects.toMatchObject({ status: 503, retryAfter: 5 });
+        expect(starts).toHaveLength(1);
+        process.env.EXPORT_PDF_SLOT_WAIT_MS = '300';
+        await peer.query(`SELECT pg_advisory_unlock(${slot})`);
+
+        // The slot is free, but the pool hands out a connection after the budget: 503, and the slot is free for others.
+        checkoutMs = 400;
+        await expect(acquirePdfSlot()).rejects.toMatchObject({ status: 503, retryAfter: 5 });
+        const { rows } = await peer.query<{ ok: boolean }>(`SELECT pg_try_advisory_lock(${slot}) AS ok`);
+        expect(rows[0]!.ok).toBe(true);
+        await peer.query(`SELECT pg_advisory_unlock(${slot})`);
+
+        // This pod's own slot was given back exactly once: one export at a time again.
+        checkoutMs = 0;
+        const release = await acquirePdfSlot();
+        await expect(acquirePdfSlot()).rejects.toMatchObject({ status: 503 });
+        await release();
+      } finally {
+        spy.mockRestore();
+        peer.release(true);
+      }
+    });
+
+    it('stops probing busy slots once the budget is spent, and gives back a slot granted too late', async () => {
+      configureCluster(makeClusterCfg(8));
+      process.env.EXPORT_PDF_SLOT_WAIT_MS = '40';
+      let checkoutMs = 0;
+      let granted = false;
+      const queries: string[] = [];
+      const release = vi.fn();
+      const client = {
+        on: () => undefined,
+        off: () => undefined,
+        release,
+        query: async (sql: string) => {
+          queries.push(/pg_advisory_unlock/.test(sql) ? 'unlock' : 'lock');
+          await new Promise((r) => setTimeout(r, granted ? 60 : 25));
+          return { rows: [{ ok: granted }] };
+        },
+      };
+      const spy = vi.spyOn(getPool(), 'connect').mockImplementation((async () => {
+        await new Promise((r) => setTimeout(r, checkoutMs));
+        return client;
+      }) as never);
+      try {
+        await expect(acquirePdfSlot()).rejects.toMatchObject({ status: 503, retryAfter: 5 });
+        // 25 ms each: a third one would start after the 40 ms budget.
+        expect(queries.length).toBeGreaterThan(0);
+        expect(queries.length).toBeLessThanOrEqual(2);
+        expect(release).toHaveBeenCalledTimes(1);
+
+        // The pool took the whole budget: no slot is probed at all.
+        queries.length = 0;
+        checkoutMs = 60;
+        await expect(acquirePdfSlot()).rejects.toMatchObject({ status: 503 });
+        expect(queries).toEqual([]);
+        expect(release).toHaveBeenCalledTimes(2);
+
+        checkoutMs = 0;
+        granted = true;
+        await expect(acquirePdfSlot()).rejects.toMatchObject({ status: 503 });
+        expect(queries).toEqual(['lock', 'unlock']);
+        expect(release).toHaveBeenCalledTimes(3);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('preserves multi-slot local concurrency in off mode (010-AC11)', async () => {
+      configureCluster(null);
+      const r1 = await acquirePdfSlot();
+      const r2 = await acquirePdfSlot();
+      await r1();
+      await r2();
+    });
   });
 });

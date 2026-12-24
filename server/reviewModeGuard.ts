@@ -114,6 +114,7 @@ export const REVIEW_EXEMPT_ROUTES: ReadonlyMap<string, ReviewExemptReason> = new
     'POST /api/proposals/:id/decision',
     // trash/routes.ts, notifications/routes.ts, integrations/chat/routes.ts
     'PUT /api/trash/settings',
+    'POST /api/trash/:id/abandon-restore',
     'POST /api/access-requests',
     'POST /api/notifications/read',
     'POST /api/access-requests/:id/decision',

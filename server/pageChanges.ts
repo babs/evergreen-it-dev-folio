@@ -17,6 +17,7 @@ import { renamePageTitle } from './pageRename.js';
 import * as gitSync from './gitSync.js';
 import * as session from './auth/session.js';
 import * as trash from './trash/service.js';
+import { spaceTx } from './cluster/spaceTx.js';
 import { query, queryOne } from './db/pool.js';
 import { HttpError, conflict, forbidden, notFound } from './errors.js';
 
@@ -96,10 +97,12 @@ export async function recordPageChange(
   before: PageChangeState | undefined,
   after: PageChangeState,
 ): Promise<void> {
-  await query(
-    `INSERT INTO page_change_history (actor_id, space_slug, page_id, action, before_state, after_state)
-     VALUES ($1,$2,$3,$4,$5,$6)`,
-    [actorId, space, pageId, action, before ? JSON.stringify(before) : null, JSON.stringify(after)],
+  await spaceTx(space, () =>
+    query(
+      `INSERT INTO page_change_history (actor_id, space_slug, page_id, action, before_state, after_state)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [actorId, space, pageId, action, before ? JSON.stringify(before) : null, JSON.stringify(after)],
+    ),
   ).catch((error) => {
     // eslint-disable-next-line no-console
     console.error(`[changes] could not record ${action} for ${pageId}:`, error);
@@ -157,7 +160,9 @@ async function undoPageDelete(actor: User, space: string, row: PageChangeRow, vi
   const restoredEntry = await storage.requireEntry(restored.pageId);
   const page = storage.toPageMeta(restoredEntry);
 
-  await query('UPDATE page_change_history SET undone_at = now() WHERE id = $1 AND actor_id = $2 AND undone_at IS NULL', [row.id, actor.id]);
+  await spaceTx(space, () =>
+    query('UPDATE page_change_history SET undone_at = now() WHERE id = $1 AND actor_id = $2 AND undone_at IS NULL', [row.id, actor.id]),
+  );
   gitSync.noteActivity(space);
   return { undone: toInfo(row), page };
 }
@@ -213,7 +218,9 @@ export async function undoPageChange(actor: User, space: string, id: string, via
       break;
   }
 
-  await query('UPDATE page_change_history SET undone_at = now() WHERE id = $1 AND actor_id = $2 AND undone_at IS NULL', [row.id, actor.id]);
+  await spaceTx(space, () =>
+    query('UPDATE page_change_history SET undone_at = now() WHERE id = $1 AND actor_id = $2 AND undone_at IS NULL', [row.id, actor.id]),
+  );
   gitSync.noteActivity(space);
   const undone = toInfo(row);
   return page ? { undone, page } : { undone };

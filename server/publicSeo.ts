@@ -21,6 +21,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PUBLIC_SITE_PATH_PREFIX } from '../shared/contracts.js';
 import { isAgentPath } from './agentPath.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { query } from './db/pool.js';
 import { isDemoMode } from './demo.js';
 import { notFound } from './errors.js';
@@ -86,6 +87,10 @@ interface SitemapRow {
   path: string;
   kind: storage.PageIndexEntry['kind'];
   updated_at: string | Date;
+  seo_unlisted: boolean | null;
+  seo_title: string | null;
+  seo_description: string | null;
+  seo_image: string | null;
 }
 
 /** The sitemap of a published space, or null when the site must not be indexed. */
@@ -93,7 +98,10 @@ export async function sitemapXml(record: PublicSpace, originFallback: string): P
   if (!siteIndexable(record)) return null;
   const base = canonicalSiteBase(record, originFallback);
   const [rows, readable, homePageId] = await Promise.all([
-    query<SitemapRow>('SELECT id, path, kind, updated_at FROM pages_index WHERE space_slug = $1 ORDER BY path', [record.slug]),
+    query<SitemapRow>(
+      'SELECT id, path, kind, updated_at, seo_unlisted, seo_title, seo_description, seo_image FROM pages_index WHERE space_slug = $1 ORDER BY path',
+      [record.slug],
+    ),
     publicReadablePageIds(record.slug),
     publicHomePageId(record.slug),
   ]);
@@ -101,7 +109,14 @@ export async function sitemapXml(record: PublicSpace, originFallback: string): P
   const urls: Array<{ loc: string; lastmod: string; home: boolean }> = [];
   for (const row of rows) {
     if (!readable.has(row.id) || isAgentPath(row.path)) continue;
-    const fields = await pageSeoFields({ kind: row.kind, absPath: `${contentDir}/${row.path}` });
+    const fields = await pageSeoFields({
+      kind: row.kind,
+      absPath: `${contentDir}/${row.path}`,
+      seoUnlisted: row.seo_unlisted,
+      seoTitle: row.seo_title,
+      seoDescription: row.seo_description,
+      seoImage: row.seo_image,
+    });
     if (fields.unlisted) continue;
     const updated = new Date(row.updated_at);
     urls.push({
@@ -129,19 +144,20 @@ export async function sitemapIndexXml(requestOrigin: string): Promise<string | n
 }
 
 export function registerPublicSeoRoutes(app: FastifyInstance): void {
-  app.get('/robots.txt', async (request, reply) => {
+  const siteSeoRoute = clusterRoute({ kind: 'site' }, 'public', { pgFastPath: 'seo' });
+  app.get('/robots.txt', siteSeoRoute, async (request, reply) => {
     const body = await robotsTxt(request.hostname, requestOrigin(request));
     return reply.header('Cache-Control', 'public, max-age=300').type('text/plain; charset=utf-8').send(body);
   });
 
-  app.get('/sitemap.xml', async (request, reply) => {
+  app.get('/sitemap.xml', siteSeoRoute, async (request, reply) => {
     const site = await resolvePublicSiteByHost(request.hostname);
     const xml = site ? await sitemapXml(site, requestOrigin(request)) : await sitemapIndexXml(requestOrigin(request));
     if (!xml) throw notFound('sitemap');
     return reply.header('Cache-Control', 'public, max-age=300').type('application/xml; charset=utf-8').send(xml);
   });
 
-  app.get(`${PUBLIC_SITE_PATH_PREFIX}/:slug/sitemap.xml`, async (request, reply) => {
+  app.get(`${PUBLIC_SITE_PATH_PREFIX}/:slug/sitemap.xml`, clusterRoute({ kind: 'param', name: 'slug' }, 'public', { pgFastPath: 'seo' }), async (request, reply) => {
     const { slug } = request.params as { slug: string };
     const site = await getPublicSpace(slug);
     if (!site) throw notFound('sitemap');

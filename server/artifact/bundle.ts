@@ -8,14 +8,15 @@
  * mode the swap goes through the late-write protocol (server/cluster/lateWrite.ts).
  */
 import { randomBytes } from 'node:crypto';
-import fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { ARTIFACT_LIMITS, type ArtifactManifest } from '../../shared/contracts.js';
 import { ARTIFACT_MANIFEST_FILE, htmlVisibleText, parseArtifactManifest, type ParsedArtifactManifest } from './manifest.js';
-import { writeFileAtomic } from '../atomicWrite.js';
-import { isInsideOwnRepo, mkdirInRepo } from '../repoBoundary.js';
-import { readRepoBytes, readRepoTextFile, repairIfStaleLateWrite, replaceRepoDir } from '../cluster/lateWrite.js';
+import { SpaceOwnershipLostError } from '../cluster/spaceContext.js';
+import * as spaceFs from '../cluster/spaceFs.js';
+import { isInsideOwnRepo } from '../repoBoundary.js';
 
 /**
  * Temp siblings a bundle write leaves only when its process died mid-swap: `.q3.artifact.<pid>.<hex>.tmp` (new) and
@@ -31,10 +32,11 @@ export function isTempBundleName(name: string): boolean {
 /** Removes a leftover temp bundle directory older than `minAgeMs` (a live write holds the space lock for seconds at most). */
 export async function removeOrphanTempBundle(abs: string, minAgeMs = 10 * 60 * 1000): Promise<void> {
   try {
-    const st = await fs.lstat(abs);
+    const st = await spaceFs.lstat(abs);
     if (!st.isDirectory() || Date.now() - st.mtimeMs < minAgeMs) return;
-    await fs.rm(abs, { recursive: true, force: true });
-  } catch {
+    await spaceFs.rm(abs, { recursive: true, force: true });
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     /* gone already */
   }
 }
@@ -59,15 +61,17 @@ export async function listBundleFiles(dirAbs: string, limit = ARTIFACT_LIMITS.ma
     if (depth > 32 || truncated) return;
     let st;
     try {
-      st = await fs.lstat(abs);
-    } catch {
+      st = await spaceFs.lstat(abs);
+    } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       return;
     }
     dirMtimeMs = Math.max(dirMtimeMs, st.mtimeMs);
     let dirents;
     try {
-      dirents = await fs.readdir(abs, { withFileTypes: true });
-    } catch {
+      dirents = await spaceFs.readdir(abs, { withFileTypes: true });
+    } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       return;
     }
     for (const d of dirents) {
@@ -81,7 +85,10 @@ export async function listBundleFiles(dirAbs: string, limit = ARTIFACT_LIMITS.ma
           truncated = true;
           return;
         }
-        const fst = await fs.lstat(childAbs).catch(() => null);
+        const fst = await spaceFs.lstat(childAbs).catch((err) => {
+          if (err instanceof SpaceOwnershipLostError) throw err;
+          return null;
+        });
         if (fst?.isFile()) files.push({ path: childRel, size: fst.size, mtimeMs: fst.mtimeMs });
       }
     }
@@ -119,23 +126,19 @@ export interface BundleInfo extends ParsedArtifactManifest {
 export async function readManifestText(dirAbs: string): Promise<string | null> {
   const abs = path.join(dirAbs, ARTIFACT_MANIFEST_FILE);
   if (!(await isInsideOwnRepo(abs))) return null;
-  // Repair stale late-writes (including a stale unlink or oversized write) before lstat, and let DB/lease errors propagate.
-  await repairIfStaleLateWrite(abs);
-  let st;
+  let opened: { fh: FileHandle; stat: Stats };
   try {
-    st = await fs.lstat(abs);
+    opened = await spaceFs.openRead(abs);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR' || code === 'ELOOP' || code === 'EINVAL') return null;
     throw err;
   }
-  if (!st.isFile() || st.size > 256 * 1024) return null;
   try {
-    return await readRepoTextFile(abs);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') return null;
-    throw err;
+    if (!opened.stat.isFile() || opened.stat.size > 256 * 1024) return null;
+    return (await opened.fh.readFile()).toString('utf8');
+  } finally {
+    await opened.fh.close().catch(() => {});
   }
 }
 
@@ -162,13 +165,14 @@ export async function resolveBundleFile(dirAbs: string, rel: string): Promise<st
   if (/[\u0000\\]/.test(rel)) return null;
   try {
     if (!(await isInsideOwnRepo(dirAbs))) return null;
-    const realDir = await fs.realpath(dirAbs);
+    const realDir = await spaceFs.realpath(dirAbs);
     const wanted = path.join(realDir, ...rel.split('/'));
-    const real = await fs.realpath(wanted);
+    const real = await spaceFs.realpath(wanted);
     if (real !== wanted) return null;
-    const st = await fs.lstat(real);
+    const st = await spaceFs.lstat(real);
     return st.isFile() ? real : null;
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return null;
   }
 }
@@ -181,9 +185,13 @@ export async function bundleSearchText(dirAbs: string, info: Pick<BundleInfo, 'm
   if (m.type !== 'embed' && m.entry) {
     const abs = await resolveBundleFile(dirAbs, m.entry);
     if (abs) {
-      const st = await fs.stat(abs).catch(() => null);
+      const st = await spaceFs.stat(abs).catch((err) => {
+        if (err instanceof SpaceOwnershipLostError) throw err;
+        return null;
+      });
       if (st && st.size <= 8 * 1024 * 1024) {
-        parts.push(htmlVisibleText(await readRepoTextFile(abs).catch(() => '')));
+        const html = (await spaceFs.readTextFileOptional(abs)) ?? '';
+        parts.push(htmlVisibleText(html));
       }
     }
   }
@@ -202,32 +210,32 @@ export async function writeBundleDir(targetAbs: string, files: ReadonlyMap<strin
   const tag = randomBytes(6).toString('hex');
   const tmp = path.join(parent, `.${name}.${process.pid}.${tag}.tmp`);
   const old = path.join(parent, `.${name}.${process.pid}.${tag}o.tmp`);
-  await mkdirInRepo(parent);
-  await fs.mkdir(tmp);
+  await spaceFs.mkdir(parent, { recursive: true });
+  await spaceFs.mkdir(tmp);
   try {
     for (const [rel, bytes] of files) {
       const abs = path.join(tmp, ...rel.split('/'));
       if (!abs.startsWith(tmp + path.sep)) throw new Error(`unsafe bundle path ${rel}`);
-      await fs.mkdir(path.dirname(abs), { recursive: true });
-      await fs.writeFile(abs, bytes);
+      await spaceFs.mkdir(path.dirname(abs), { recursive: true });
+      await spaceFs.writeFileAtomic(abs, bytes);
     }
-    if (manifestText !== null) await fs.writeFile(path.join(tmp, ARTIFACT_MANIFEST_FILE), manifestText, 'utf8');
+    if (manifestText !== null) await spaceFs.writeFileAtomic(path.join(tmp, ARTIFACT_MANIFEST_FILE), manifestText);
   } catch (err) {
-    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    await spaceFs.rm(tmp, { recursive: true, force: true }).catch(() => {});
     throw err;
   }
   try {
     // The swap is tracked per file in cluster mode (server/cluster/lateWrite.ts); staging stays an untracked temp dir.
-    await replaceRepoDir(tmp, targetAbs, old);
+    await spaceFs.replaceRepoDir(tmp, targetAbs, old);
   } catch (err) {
-    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    await spaceFs.rm(tmp, { recursive: true, force: true }).catch(() => {});
     throw err;
   }
 }
 
 /** Replaces only artifact.yaml of an existing bundle (atomic file write). */
 export async function writeManifestFile(dirAbs: string, text: string): Promise<void> {
-  await writeFileAtomic(path.join(dirAbs, ARTIFACT_MANIFEST_FILE), text);
+  await spaceFs.writeFileAtomic(path.join(dirAbs, ARTIFACT_MANIFEST_FILE), text);
 }
 
 /** The bundle as a zip (the manifest included), rooted at `<stem>.artifact/`. */
@@ -238,7 +246,7 @@ export async function zipBundle(dirAbs: string): Promise<Buffer> {
   for (const f of files) {
     const abs = await resolveBundleFile(dirAbs, f.path);
     if (!abs) continue;
-    root.file(f.path, await readRepoBytes(abs), { date: new Date(f.mtimeMs) });
+    root.file(f.path, await spaceFs.readFile(abs), { date: new Date(f.mtimeMs) });
   }
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
 }

@@ -54,6 +54,8 @@ import {
   WidthType,
   convertInchesToTwip,
 } from 'docx';
+import { SpaceOwnershipLostError } from '../cluster/spaceContext.js';
+import { HttpError } from '../errors.js';
 import { readFileForExport, type MayReadFile } from '../fileAccess.js';
 import type { PageIndexEntry } from '../storage.js';
 import { rasterizeSvg } from './pdf.js';
@@ -355,7 +357,10 @@ async function loadImage(ctx: DocxContext, url: string): Promise<LoadedImage | n
       }
     }
     // Anything else (AVIF, TIFF, ...) stays null: the caller prints a visible placeholder rather than dropping it.
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    // No render slot in time: a retry gives the real document, so placeholders must not go out as a success.
+    if (err instanceof HttpError && err.status === 503) throw err;
     result = null;
   }
 

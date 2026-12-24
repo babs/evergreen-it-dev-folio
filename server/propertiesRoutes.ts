@@ -24,6 +24,7 @@ import { updatePagePropertiesBodySchema, updatePropertyTypesBodySchema, updateVe
 import { userViewer } from './accessSql.js';
 import { recordAudit } from './audit.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { assertNotDemoAccount } from './demo.js';
 import { badRequest } from './errors.js';
 import { PropertiesConflictError, propertiesStoreOf, readPageProperties, savePageProperties } from './properties.js';
@@ -40,13 +41,14 @@ async function mayEdit(request: FastifyRequest, entry: PageIndexEntry): Promise<
 }
 
 export function registerPropertiesRoutes(app: FastifyInstance): void {
-  app.get('/api/pages/:id/properties', async (request) => {
+  const pageRoute = clusterRoute({ kind: 'page', param: 'id' }, 'member');
+  app.get('/api/pages/:id/properties', pageRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     return readPageProperties(entry, await mayEdit(request, entry));
   });
 
-  app.put('/api/pages/:id/properties', async (request, reply) => {
+  app.put('/api/pages/:id/properties', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(updatePagePropertiesBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -62,7 +64,7 @@ export function registerPropertiesRoutes(app: FastifyInstance): void {
   });
 
   // Owner, deadline and "Mark as verified" (shared/verification.ts): a merge into the page's own properties.
-  app.put('/api/pages/:id/verification', async (request, reply) => {
+  app.put('/api/pages/:id/verification', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(updateVerificationBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -75,13 +77,13 @@ export function registerPropertiesRoutes(app: FastifyInstance): void {
     }
   });
 
-  app.get('/api/spaces/:space/property-types', async (request) => {
+  app.get('/api/spaces/:space/property-types', clusterRoute({ kind: 'param', name: 'space' }, 'member'), async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     return readSpacePropertyTypes(space, userViewer(request.authUser!));
   });
 
-  app.put('/api/spaces/:space/property-types', async (request) => {
+  app.put('/api/spaces/:space/property-types', clusterRoute({ kind: 'param', name: 'space' }, 'member', true), async (request) => {
     const { space } = request.params as { space: string };
     const user = request.authUser!;
     assertNotDemoAccount(user, 'Editing property types');

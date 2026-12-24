@@ -16,12 +16,13 @@ import type { FastifyInstance } from 'fastify';
 import type { SpaceFilesResponse } from '../shared/contracts.js';
 import { userViewer } from './accessSql.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { clampOffset } from './indexV2/read.js';
 import { clampFilesLimit, listSpaceFiles } from './spaceFiles.js';
 import { queryString } from './validate.js';
 
 export function registerSpaceFilesRoutes(app: FastifyInstance): void {
-  app.get('/api/spaces/:space/files', async (request) => {
+  app.get('/api/spaces/:space/files', clusterRoute({ kind: 'none' }, 'none'), async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const q = request.query;

@@ -21,6 +21,9 @@ import type { SsoDiscoverResult } from '../../shared/contracts.js';
 import { ssoDiscoverBodySchema } from '../../shared/contracts.js';
 import { parseBody } from '../validate.js';
 import { recordAudit } from '../audit.js';
+import { isClusterMode } from '../cluster/index.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
+import { createSsrfGuardedFetch } from '../net/ssrfGuard.js';
 import { publicUrlOrOrigin } from '../publicUrl.js';
 import * as session from './session.js';
 import * as providers from './providers.js';
@@ -68,6 +71,24 @@ function insecureAllowed(issuer: URL): boolean {
   return /^(1|true|yes)$/i.test(process.env.FOLIO_OIDC_ALLOW_HTTP ?? '');
 }
 
+function createOidcGuardedFetch(): client.CustomFetch {
+  return (url, options) => {
+    const guardedFetch = createSsrfGuardedFetch({
+      allowlist: true,
+      allowPrivate: !isClusterMode(),
+      redirect: 'manual',
+      socketTimeoutMs: 15_000,
+    });
+    return guardedFetch(url, {
+      method: options.method,
+      headers: options.headers,
+      body: options.body as RequestInit['body'],
+      redirect: options.redirect,
+      signal: options.signal,
+    });
+  };
+}
+
 export async function clientConfigFor(provider: AuthProvider): Promise<client.Configuration> {
   const key = `${provider.updatedAt}|${provider.issuer}|${provider.clientId}|${provider.clientSecret ? createHash('sha256').update(provider.clientSecret).digest('hex') : ''}`;
   const cached = discoveryCache.get(provider.id);
@@ -76,9 +97,10 @@ export async function clientConfigFor(provider: AuthProvider): Promise<client.Co
   const issuerUrl = new URL(provider.issuer);
   const execute: Array<(config: client.Configuration) => void> = [];
   if (insecureAllowed(issuerUrl)) execute.push(client.allowInsecureRequests);
+  const oidcFetch: client.CustomFetch = testFetch ?? createOidcGuardedFetch();
   const discovered = await client.discovery(issuerUrl, provider.clientId, undefined, client.None(), {
     execute,
-    ...(testFetch ? { [client.customFetch]: testFetch } : {}),
+    [client.customFetch]: oidcFetch,
   });
   const server = discovered.serverMetadata();
   // OIDC's default token endpoint auth is client_secret_basic; use post only when the provider says it is the only one.
@@ -90,7 +112,7 @@ export async function clientConfigFor(provider: AuthProvider): Promise<client.Co
       ? client.ClientSecretPost(provider.clientSecret)
       : client.ClientSecretBasic(provider.clientSecret);
   const config = new client.Configuration(server, provider.clientId, provider.clientSecret ? { client_secret: provider.clientSecret } : {}, auth);
-  if (testFetch) config[client.customFetch] = testFetch;
+  config[client.customFetch] = oidcFetch;
   for (const fn of execute) fn(config);
   // The ID token comes straight from the token endpoint over TLS — still, verify its signature against the JWKS.
   client.enableNonRepudiationChecks(config);
@@ -318,13 +340,14 @@ async function callbackHandler(request: FastifyRequest, reply: FastifyReply, slu
 }
 
 export function registerOidcRoutes(app: FastifyInstance): void {
-  app.get('/api/auth/oidc/:slug/start', async (request, reply) => startHandler(request, reply, (request.params as { slug: string }).slug));
-  app.get('/api/auth/oidc/:slug/callback', async (request, reply) => callbackHandler(request, reply, (request.params as { slug: string }).slug));
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/auth/oidc/:slug/start', noneRoute, async (request, reply) => startHandler(request, reply, (request.params as { slug: string }).slug));
+  app.get('/api/auth/oidc/:slug/callback', noneRoute, async (request, reply) => callbackHandler(request, reply, (request.params as { slug: string }).slug));
   // The pre-SSO Google URLs: the button of an old cached client, and the callback registered in existing Google clients.
-  app.get('/api/auth/google/start', async (request, reply) => startHandler(request, reply, 'google'));
-  app.get('/api/auth/google/callback', async (request, reply) => callbackHandler(request, reply, 'google'));
+  app.get('/api/auth/google/start', noneRoute, async (request, reply) => startHandler(request, reply, 'google'));
+  app.get('/api/auth/google/callback', noneRoute, async (request, reply) => callbackHandler(request, reply, 'google'));
 
-  app.post('/api/auth/sso/discover', async (request): Promise<SsoDiscoverResult> => {
+  app.post('/api/auth/sso/discover', noneRoute, async (request): Promise<SsoDiscoverResult> => {
     const { email } = parseBody(ssoDiscoverBodySchema, request.body);
     const provider = await providers.providerForEmail(email);
     return { provider: provider ? toPublicProvider(provider) : null, enforced: Boolean(provider?.enforceSso) };

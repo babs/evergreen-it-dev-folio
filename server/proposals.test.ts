@@ -475,7 +475,7 @@ describe('agent write mode and the review queue (real PG)', () => {
       const realQueryOne = pool.queryOne;
       let failed = false;
       const flaky = vi.spyOn(pool, 'queryOne').mockImplementation(async (text, params) => {
-        if (!failed && params?.[0] === mover.id && text.includes('FROM pages_index WHERE id')) {
+        if (!failed && params?.[0] === mover.id && /FROM pages_index p\b[\s\S]*WHERE p\.id = \$1/.test(text)) {
           failed = true;
           throw new Error('connection reset');
         }

@@ -56,10 +56,11 @@
  * SVG is unaffected (a CSP on the image resource does not apply to the page
  * that embeds it).
  */
-import fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import * as fastifyStaticModule from '@fastify/static';
 import type { User } from '../shared/contracts.js';
 import * as session from './auth/session.js';
 import * as roles from './access/roles.js';
@@ -72,9 +73,11 @@ import { resolveShareScope, type ShareScope } from './export/shareScope.js';
 import { artifactBundleOf } from './artifact/manifest.js';
 import * as pageAccess from './pageAccess.js';
 import { getPublicSpace, publicReadablePageIds } from './publicSites.js';
-import { serveHeadersForPath } from './safeServe.js';
+import { serveHeadersForHandle } from './safeServe.js';
 import * as storage from './storage.js';
-import { readRepoTextFile } from './cluster/lateWrite.js';
+import { clusterRoute } from './cluster/routeConfig.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import { parsePageMetaAsync } from './indexV2/parse.js';
 import { classifyLinkTarget, type PageLookup } from './indexV2/resolve.js';
 import { loadLinkTargets } from './indexV2/store.js';
@@ -82,19 +85,18 @@ import type { PageIndexEntry } from './storage.js';
 import { queryString } from './validate.js';
 import { setSentryUser } from './sentry.js';
 import { CANVAS_MAX_BYTES, parseJsonCanvas } from '../shared/canvas/index.js';
-import { assertInsideOwnRepo } from './repoBoundary.js';
+import { isInsideOwnRepo } from './repoBoundary.js';
 import { filesClosedByTrash, trashedNaming } from './trash/closedFiles.js';
 
-const fastifyStatic = fastifyStaticModule.default;
-/**
- * The safe-serving headers the handler decided for the file it is about to
- * send, by request. Applied in the route's `onSend` hook, never before
- * `reply.sendFile`: @fastify/static sets Content-Type from the file
- * extension itself while it sends and would overwrite anything set earlier
- * (see safeServe.test.ts). A request that fails or is refused never gets an
- * entry, so no error response carries file headers.
- */
-const pendingFileHeaders = new WeakMap<FastifyRequest, Record<string, string>>();
+function isNotFoundFsCode(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ELOOP' || code === 'EINVAL';
+}
+
+function isMissingFileCode(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR';
+}
 
 type PageKind = PageIndexEntry['kind'];
 
@@ -262,24 +264,38 @@ async function indexedReference(ids: readonly string[], relPath: string): Promis
 async function pageReferences(page: PageSource, targets: LinkTargets, unindexed = false): Promise<Set<string>> {
   if (!REFERENCING_KINDS.has(page.kind)) return new Set();
   let refs = new Set<string>();
-  const stat = await fs.stat(page.absPath).catch(() => null);
+  let stat: Stats | null = null;
+  try {
+    stat = await spaceFs.stat(page.absPath);
+  } catch (err) {
+    if (!isMissingFileCode(err)) throw err;
+  }
   if (stat?.isFile()) {
     const key = `${page.absPath}\0${stat.mtimeMs}\0${stat.size}`;
     const cached = referenceCache.get(page.id);
     if (cached?.key === key) {
       refs = cached.refs;
     } else {
-      const text = await readRepoTextFile(page.absPath).catch(() => '');
-      refs = page.kind === 'canvas' ? canvasReferencedFiles(text, page.relPath, page.space) : referencedFiles(text, page.relPath, page.space);
-      referenceCache.delete(page.id);
-      referenceCache.set(page.id, { key, refs });
-      if (referenceCache.size > REFERENCE_CACHE_MAX) referenceCache.delete(referenceCache.keys().next().value!);
+      // Only swallow missing-file errors; transient PG/lease/ownership errors must propagate instead of caching empty refs.
+      const text = await spaceFs.readTextFileOptional(page.absPath);
+      if (text !== undefined) {
+        refs = page.kind === 'canvas' ? canvasReferencedFiles(text, page.relPath, page.space) : referencedFiles(text, page.relPath, page.space);
+        referenceCache.delete(page.id);
+        referenceCache.set(page.id, { key, refs });
+        if (referenceCache.size > REFERENCE_CACHE_MAX) referenceCache.delete(referenceCache.keys().next().value!);
+      }
     }
   }
   const live = page.kind === 'doc' && collab.isDocLive(page.id) ? collab.getLiveText(page.id) : undefined;
   if (!live && !unindexed) return refs;
-  const text = live ?? (page.kind === 'doc' ? await readRepoTextFile(page.absPath).catch(() => '') : '');
+  const text = live ?? (page.kind === 'doc' ? await spaceFs.readTextFile(page.absPath).catch(absentText) : '');
   return new Set([...refs, ...referencedFiles(text, page.relPath, page.space), ...(await namedFiles(text, page.relPath, targets))]);
+}
+
+/** A missing or unreadable file references nothing; a space this pod no longer owns is no answer at all. */
+function absentText(err: unknown): string {
+  if (err instanceof SpaceOwnershipLostError) throw err;
+  return '';
 }
 
 async function anyReferences(pages: Iterable<PageSource>, relPath: string, targets: LinkTargets): Promise<boolean> {
@@ -404,7 +420,7 @@ export function userMayReadFile(user: User, space: string, ignorePageId?: string
     return requireUnindexedFileAccess(user, space, relPath, ignorePageId).then(
       () => true,
       (err) => {
-        if (err instanceof HttpError) return false;
+        if (err instanceof HttpError && err.status < 500) return false;
         throw err;
       },
     );
@@ -417,7 +433,7 @@ export function sessionMayReadFile(request: FastifyRequest, space: string): MayR
     requireSessionFileAccess(request, space, relPath).then(
       () => true,
       (err) => {
-        if (err instanceof HttpError) return false;
+        if (err instanceof HttpError && err.status < 500) return false;
         throw err;
       },
     );
@@ -489,10 +505,17 @@ export async function unindexedRestrictedIds(space: string, relPath: string): Pr
 async function frontmatterId(space: string, relPath: string): Promise<string | undefined> {
   if (!/\.mdx?$/i.test(relPath)) return undefined;
   const abs = path.join(storage.getSpaceDir(space), relPath);
-  const stat = await fs.stat(abs).catch(() => null);
-  if (!stat?.isFile() || stat.size > 4 * 1024 * 1024) return undefined;
+  let stat: Stats | null = null;
   try {
-    const id: unknown = matter(await readRepoTextFile(abs), {}).data.id;
+    stat = await spaceFs.stat(abs);
+  } catch (err) {
+    if (!isMissingFileCode(err)) throw err;
+  }
+  if (!stat?.isFile() || stat.size > 4 * 1024 * 1024) return undefined;
+  const text = await spaceFs.readTextFileOptional(abs);
+  if (text === undefined) return undefined;
+  try {
+    const id: unknown = matter(text, {}).data.id;
     return typeof id === 'string' && id ? id : undefined;
   } catch {
     return undefined;
@@ -574,15 +597,15 @@ export async function filesOfHiddenPagesOnly(space: string, hidden: ReadonlyArra
   return only;
 }
 
-/** True when `relPath` under `root` is a regular file reached without crossing a symlink. */
-async function isPlainFileInside(root: string, relPath: string): Promise<boolean> {
+/** True when `relPath` under `root` resolves without crossing any symlink in its parent directories. */
+async function isConfinedPlainPath(root: string, relPath: string): Promise<boolean> {
   try {
-    await assertInsideOwnRepo(root); // realpath below would follow a content root that became a link
-    const [realRoot, realFile] = await Promise.all([fs.realpath(root), fs.realpath(path.join(root, relPath))]);
-    if (realFile !== path.join(realRoot, relPath)) return false;
-    return (await fs.stat(realFile)).isFile();
-  } catch {
-    return false;
+    if (!(await isInsideOwnRepo(root))) return false; // realpath below would follow a content root that became a link
+    const [realRoot, realFile] = await Promise.all([spaceFs.realpath(root), spaceFs.realpath(path.join(root, relPath))]);
+    return realFile === path.join(realRoot, relPath);
+  } catch (err) {
+    if (isNotFoundFsCode(err)) return false;
+    throw err;
   }
 }
 
@@ -594,8 +617,19 @@ export async function readFileForExport(space: string, rawPath: string, mayRead:
   const relPath = normalizeFilePath(rawPath);
   if (!relPath || !(await mayRead(relPath))) return undefined;
   const root = storage.getSpaceDir(space);
-  if (!(await isPlainFileInside(root, relPath))) return undefined;
-  return fs.readFile(path.join(root, relPath));
+  if (!(await isConfinedPlainPath(root, relPath))) return undefined;
+  let opened: { fh: FileHandle; stat: Stats };
+  try {
+    opened = await spaceFs.openRead(path.join(root, relPath));
+  } catch (err) {
+    if (isNotFoundFsCode(err)) return undefined;
+    throw err;
+  }
+  try {
+    return await opened.fh.readFile();
+  } finally {
+    await opened.fh.close().catch(() => {});
+  }
 }
 
 /** Read a page's repository cover for a viewer who can open both the page and the file. */
@@ -609,17 +643,90 @@ export async function readRepositoryCover(entry: PageIndexEntry, viewer: User, r
   }
   if (!pages.length) await requireUnindexedFileAccess(viewer, entry.space, relPath);
   const root = storage.getSpaceDir(entry.space);
-  if (!(await isPlainFileInside(root, relPath))) return undefined;
-  const file = await fs.open(path.join(root, relPath), 'r');
+  let opened: { fh: FileHandle; stat: Stats };
   try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) return undefined;
-    const data = Buffer.alloc(stat.size);
-    const { bytesRead } = await file.read(data, 0, stat.size, 0);
-    return bytesRead === stat.size ? data : undefined;
-  } finally {
-    await file.close();
+    opened = await spaceFs.openRead(path.join(root, relPath));
+  } catch (err) {
+    if (isNotFoundFsCode(err)) return undefined;
+    throw err;
   }
+  try {
+    if (!(await isConfinedPlainPath(root, relPath))) return undefined;
+    const { fh, stat } = opened;
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) return undefined;
+    const data = await fh.readFile();
+    return data.length > 0 && data.length <= maxBytes ? data : undefined;
+  } finally {
+    await opened.fh.close().catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers (ETag, 304, Range)
+// ---------------------------------------------------------------------------
+
+function etagFor(stat: Stats): string {
+  return `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+}
+
+function etagMatches(headerValue: string, etag: string): boolean {
+  const stripWeak = (v: string) => v.trim().replace(/^W\//i, '');
+  const target = stripWeak(etag);
+  for (const part of headerValue.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed === '*' || stripWeak(trimmed) === target) return true;
+  }
+  return false;
+}
+
+function isNotModified(request: FastifyRequest, etag: string, mtimeMs: number): boolean {
+  const inm = request.headers['if-none-match'];
+  if (typeof inm === 'string' && inm.trim() !== '') {
+    return etagMatches(inm, etag);
+  }
+  const ims = request.headers['if-modified-since'];
+  if (typeof ims === 'string' && ims.trim() !== '') {
+    const imsMs = Date.parse(ims);
+    if (Number.isFinite(imsMs) && Math.floor(mtimeMs / 1000) * 1000 <= imsMs) return true;
+  }
+  return false;
+}
+
+function ifRangeSatisfied(request: FastifyRequest, etag: string, lastModified: string, mtimeMs: number): boolean {
+  const ifRange = request.headers['if-range'];
+  if (typeof ifRange !== 'string' || ifRange.trim() === '') return true;
+  const trimmed = ifRange.trim();
+  if (trimmed.startsWith('"') || /^W\//i.test(trimmed)) return trimmed === etag;
+  if (trimmed === lastModified) return true;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && Math.floor(mtimeMs / 1000) * 1000 <= parsed;
+}
+
+type ParsedRange = { kind: 'ignore' } | { kind: 'unsatisfiable' } | { kind: 'range'; start: number; end: number };
+
+function parseByteRange(headerValue: string, size: number): ParsedRange {
+  if (!headerValue.startsWith('bytes=')) return { kind: 'ignore' };
+  const spec = headerValue.slice('bytes='.length).trim();
+  if (!spec || spec.includes(',')) return { kind: 'ignore' };
+  const m = /^(\d*)-(\d*)$/.exec(spec);
+  if (!m || (m[1] === '' && m[2] === '')) return { kind: 'ignore' };
+  if (size === 0) return { kind: 'unsatisfiable' };
+  if (m[1] === '') {
+    const suffix = Number(m[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'unsatisfiable' };
+    return { kind: 'range', start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  if (!Number.isSafeInteger(start) || start >= size) return { kind: 'unsatisfiable' };
+  if (m[2] === '') return { kind: 'range', start, end: size - 1 };
+  const rawEnd = Number(m[2]);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) return { kind: 'unsatisfiable' };
+  return { kind: 'range', start, end: Math.min(rawEnd, size - 1) };
+}
+
+/** Tests only: clears the per-page parsed reference cache. */
+export function __clearFileReferenceCacheForTests(): void {
+  referenceCache.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -632,58 +739,101 @@ export async function readRepositoryCover(entry: PageIndexEntry, viewer: User, r
  * does its own share-token-or-session check (see index.ts's comment there).
  */
 export async function registerFileRoutes(app: FastifyInstance): Promise<void> {
-  await app.register(fastifyStatic, { root: storage.REPOS_DIR, serve: false });
+  app.get('/files/:space/*', clusterRoute({ kind: 'param', name: 'space' }, 'capability'), async (request, reply) => {
+    const { space, '*': rest } = request.params as { space: string; '*': string };
+    const relPath = normalizeFilePath(rest);
+    if (!relPath) throw notFound('file');
 
-  app.get(
-    '/files/:space/*',
-    {
-      // Runs after @fastify/static has set its own headers, for 200, 206 and
-      // 304 alike; an error status (4xx/5xx) is left exactly as it was.
-      onSend: async (request, reply, payload) => {
-        const headers = pendingFileHeaders.get(request);
-        if (headers && reply.statusCode < 400) reply.headers(headers);
-        return payload;
-      },
-    },
-    async (request, reply) => {
-      const { space, '*': rest } = request.params as { space: string; '*': string };
-      const relPath = normalizeFilePath(rest);
-      if (!relPath) throw notFound('file');
-
-      const shareToken = queryString(request.query, 'share');
-      if (shareToken) {
-        const scope = await resolveShareScope(shareToken); // undefined for unknown OR revoked
-        if (!scope) return reply.status(401).send({ error: 'invalid or revoked share token' });
-        // Decided from the share's page set and its pages' own content alone,
-        // before the filesystem is consulted: 403 here says nothing about
-        // whether a file outside the grant exists.
-        if (!(await shareMayReadFile(scope, space, relPath))) return reply.status(403).send({ error: 'share link does not grant access to this file' });
+    const shareToken = queryString(request.query, 'share');
+    if (shareToken) {
+      const scope = await resolveShareScope(shareToken); // undefined for unknown OR revoked
+      if (!scope) return reply.status(401).send({ error: 'invalid or revoked share token' });
+      // Decided from the share's page set and its pages' own content alone,
+      // before the filesystem is consulted: 403 here says nothing about
+      // whether a file outside the grant exists.
+      if (!(await shareMayReadFile(scope, space, relPath))) return reply.status(403).send({ error: 'share link does not grant access to this file' });
+    } else {
+      const resolved = await session.resolveAuth(request);
+      if (resolved) {
+        request.authUser = resolved.user;
+        request.tokenScopes = resolved.tokenScopes;
+        setSentryUser(resolved.user.id);
+        await requireSessionFileAccess(request, space, relPath);
+      } else if (await getPublicSpace(space)) {
+        // No session, but the space is published (public sites): its public
+        // pages and the files they reference are open to anyone.
+        if (!(await publicMayReadFile(space, relPath))) return reply.status(403).send({ error: 'this file is not part of the public site' });
       } else {
-        const resolved = await session.resolveAuth(request);
-        if (resolved) {
-          request.authUser = resolved.user;
-          request.tokenScopes = resolved.tokenScopes;
-          setSentryUser(resolved.user.id);
-          await requireSessionFileAccess(request, space, relPath);
-        } else if (await getPublicSpace(space)) {
-          // No session, but the space is published (public sites): its public
-          // pages and the files they reference are open to anyone.
-          if (!(await publicMayReadFile(space, relPath))) return reply.status(403).send({ error: 'this file is not part of the public site' });
-        } else {
-          return reply.status(401).send({ error: 'authentication required' });
+        return reply.status(401).send({ error: 'authentication required' });
+      }
+    }
+
+    const root = storage.getSpaceDir(space);
+    const abs = path.join(root, relPath);
+    // Open via spaceFs.openRead BEFORE confinement check so a stale unlink is repaired before returning 404.
+    let opened: { fh: FileHandle; stat: Stats };
+    try {
+      opened = await spaceFs.openRead(abs);
+    } catch (err) {
+      if (isNotFoundFsCode(err)) throw notFound('file');
+      throw err;
+    }
+
+    let handedOff = false;
+    try {
+      const { fh, stat } = opened;
+      if (!stat.isFile() || !(await isConfinedPlainPath(root, relPath))) throw notFound('file');
+
+      const headers = await serveHeadersForHandle(fh, stat, path.basename(relPath));
+      if (!headers) throw notFound('file');
+
+      const etag = etagFor(stat);
+      const lastModified = stat.mtime.toUTCString();
+      const baseHeaders: Record<string, string> = {
+        ...headers,
+        'Cache-Control': 'private, no-cache',
+        ETag: etag,
+        'Last-Modified': lastModified,
+        'Accept-Ranges': 'bytes',
+      };
+
+      if (isNotModified(request, etag, stat.mtimeMs)) {
+        return reply.status(304).headers(baseHeaders).send();
+      }
+
+      const rangeHeader = request.headers.range;
+      if (typeof rangeHeader === 'string' && ifRangeSatisfied(request, etag, lastModified, stat.mtimeMs)) {
+        const parsed = parseByteRange(rangeHeader, stat.size);
+        if (parsed.kind === 'unsatisfiable') {
+          return reply
+            .status(416)
+            .header('Content-Range', `bytes */${stat.size}`)
+            .header('Accept-Ranges', 'bytes')
+            .send();
+        }
+        if (parsed.kind === 'range') {
+          const length = parsed.end - parsed.start + 1;
+          reply
+            .status(206)
+            .headers(baseHeaders)
+            .header('Content-Range', `bytes ${parsed.start}-${parsed.end}/${stat.size}`)
+            .header('Content-Length', String(length));
+          // Send an empty stream on HEAD so Fastify's headRouteOnSendHandler preserves Content-Length while closing fh immediately.
+          if (request.method === 'HEAD') return reply.send(Readable.from([]));
+          const stream = fh.createReadStream({ start: parsed.start, end: parsed.end, autoClose: true });
+          handedOff = true;
+          return reply.send(stream);
         }
       }
 
-      const root = storage.getSpaceDir(space);
-      if (!(await isPlainFileInside(root, relPath))) throw notFound('file');
-      // The headers describe the very file that is sent: `relPath` is what was
-      // authorized and checked above, and sendFile opens `root` + `relPath`
-      // (it encodeURI()s the path before @fastify/send decodes it again, so
-      // nothing is decoded a second time — a test pins this).
-      const headers = await serveHeadersForPath(path.join(root, relPath), path.basename(relPath));
-      if (!headers) throw notFound('file'); // vanished since the check, or not a regular file any more
-      pendingFileHeaders.set(request, headers);
-      return reply.sendFile(relPath, root);
-    },
-  );
+      reply.status(200).headers(baseHeaders).header('Content-Length', String(stat.size));
+      if (request.method === 'HEAD') return reply.send(Readable.from([]));
+      if (stat.size === 0) return reply.send(Buffer.alloc(0));
+      const stream = fh.createReadStream({ start: 0, end: stat.size - 1, autoClose: true });
+      handedOff = true;
+      return reply.send(stream);
+    } finally {
+      if (!handedOff) await opened.fh.close().catch(() => {});
+    }
+  });
 }

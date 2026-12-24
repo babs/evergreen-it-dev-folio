@@ -13,12 +13,15 @@
  * state in front for a signed-in reader, so the polyfill is full before the
  * page's own scripts run. `/art/<token>/__folio/bridge.js` serves the same code.
  */
-import { createReadStream, readFileSync } from 'node:fs';
-import fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { ARTIFACT_CDN_ALLOWLIST } from '../../shared/contracts.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
+import * as spaceFs from '../cluster/spaceFs.js';
 import * as storage from '../storage.js';
 import { readBundleInfo, resolveBundleFile } from './bundle.js';
 import { FOLIO_RESERVED_DIR, scriptJson } from './manifest.js';
@@ -97,10 +100,10 @@ export function artifactContentType(rel: string): string {
   return (dot >= 0 && TYPES[rel.slice(dot + 1).toLowerCase()]) || 'application/octet-stream';
 }
 
-let bridgeSource: string | null = null;
-function bridgeScript(): string {
-  bridgeSource ??= readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'bridge.js'), 'utf8');
-  return bridgeSource;
+let bridgeSourcePromise: Promise<string> | null = null;
+function bridgeScript(): Promise<string> {
+  bridgeSourcePromise ??= spaceFs.readTextFile(path.join(path.dirname(fileURLToPath(import.meta.url)), 'bridge.js'));
+  return bridgeSourcePromise;
 }
 
 /** The URL the bridge is also served from (absolute on ARTIFACTS_ORIGIN when set). The entry page inlines it instead. */
@@ -115,7 +118,7 @@ async function bridgeWithState(entryId: string, userId: string | null | undefine
     const state = await readArtifactState(entryId, userId).catch(() => null);
     if (state) prefix = `window.__FOLIO_ARTIFACT_PRELOAD__=${scriptJson(state)};\n`;
   }
-  return prefix + bridgeScript();
+  return prefix + (await bridgeScript());
 }
 
 /**
@@ -147,7 +150,7 @@ function fail(reply: FastifyReply, status: number, message: string): FastifyRepl
 
 export function registerArtifactServeRoutes(app: FastifyInstance): void {
   // One wildcard, split here: a token is longer than the router's 100-character limit for a `:param`.
-  app.get('/art/*', async (request, reply) => {
+  app.get('/art/*', clusterRoute({ kind: 'artWildcard' }, 'capability'), async (request, reply) => {
     const wildcard = (request.params as { '*': string })['*'] ?? '';
     const slash = wildcard.indexOf('/');
     const token = slash === -1 ? wildcard : wildcard.slice(0, slash);
@@ -170,14 +173,35 @@ export function registerArtifactServeRoutes(app: FastifyInstance): void {
     const abs = await resolveBundleFile(entry.absPath, rel);
     if (!abs) return fail(reply, 404, 'not found');
     const info = await readBundleInfo(entry.absPath);
-    reply.headers(ARTIFACT_HEADERS).type(artifactContentType(rel));
     if (info.manifest.type !== 'embed' && rel === info.manifest.entry) {
-      const html = await fs.readFile(abs, 'utf8');
+      const html = await spaceFs.readTextFileOptional(abs);
+      if (html === undefined) return fail(reply, 404, 'not found');
+      reply.headers(ARTIFACT_HEADERS).type(artifactContentType(rel));
       // The inlined bridge carries the reader's state: the entry is never cached or shared.
       return reply.header('cache-control', 'private, no-store').send(injectBridge(html, await bridgeWithState(entry.id, claims.userId)));
     }
-    const st = await fs.stat(abs);
-    reply.header('content-length', String(st.size));
-    return reply.send(createReadStream(abs));
+    let opened: { fh: FileHandle; stat: Stats };
+    try {
+      opened = await spaceFs.openRead(abs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' || code === 'EISDIR' || code === 'ENOTDIR' || code === 'ELOOP' || code === 'EINVAL') {
+        return fail(reply, 404, 'not found');
+      }
+      throw err;
+    }
+    let handedOff = false;
+    try {
+      const { fh, stat } = opened;
+      reply.headers(ARTIFACT_HEADERS).type(artifactContentType(rel)).header('content-length', String(stat.size));
+      // Send an empty stream on HEAD so Fastify's headRouteOnSendHandler preserves Content-Length while closing fh immediately.
+      if (request.method === 'HEAD') return reply.send(Readable.from([]));
+      if (stat.size === 0) return reply.send(Buffer.alloc(0));
+      const stream = fh.createReadStream({ start: 0, end: stat.size - 1, autoClose: true });
+      handedOff = true;
+      return reply.send(stream);
+    } finally {
+      if (!handedOff) await opened.fh.close().catch(() => {});
+    }
   });
 }

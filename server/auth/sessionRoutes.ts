@@ -10,6 +10,7 @@ import type { SessionInfo } from '../../shared/contracts.js';
 import { HttpError } from '../errors.js';
 import { recordAudit } from '../audit.js';
 import { assertNotDemo, assertNotDemoAccount } from '../demo.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import * as store from './store.js';
 import * as session from './session.js';
 
@@ -28,14 +29,15 @@ function adminGuard(request: FastifyRequest): void {
 }
 
 export function registerSessionRoutes(app: FastifyInstance): void {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
   // --- Own sessions --------------------------------------------------------
 
-  app.get('/api/me/sessions', async (request): Promise<{ sessions: SessionInfo[] }> => {
+  app.get('/api/me/sessions', noneRoute, async (request): Promise<{ sessions: SessionInfo[] }> => {
     session.requireCookieAuth(request);
     return { sessions: await store.listActiveSessions(request.authUser!.id, request.cookies?.[session.SESSION_COOKIE_NAME]) };
   });
 
-  app.delete('/api/me/sessions/:id', async (request, reply) => {
+  app.delete('/api/me/sessions/:id', noneRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     assertNotDemo('Signing out a device');
     const { id } = request.params as { id: string };
@@ -49,7 +51,7 @@ export function registerSessionRoutes(app: FastifyInstance): void {
   });
 
   /** "Sign out other devices": every session of the caller except the one making the request. */
-  app.post('/api/me/sessions/revoke-others', async (request) => {
+  app.post('/api/me/sessions/revoke-others', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     assertNotDemo('Signing out other devices');
     const user = request.authUser!;
@@ -60,7 +62,7 @@ export function registerSessionRoutes(app: FastifyInstance): void {
 
   // --- Instance admin: another person's sessions ---------------------------
 
-  app.get('/api/users/:id/sessions', async (request): Promise<{ sessions: SessionInfo[] }> => {
+  app.get('/api/users/:id/sessions', noneRoute, async (request): Promise<{ sessions: SessionInfo[] }> => {
     session.requireCookieAuth(request);
     session.requireInstanceAdmin(request);
     const { id } = request.params as { id: string };
@@ -69,7 +71,7 @@ export function registerSessionRoutes(app: FastifyInstance): void {
     return { sessions: await store.listActiveSessions(id, id === request.authUser!.id ? request.cookies?.[session.SESSION_COOKIE_NAME] : undefined) };
   });
 
-  app.delete('/api/users/:id/sessions/:sessionId', async (request) => {
+  app.delete('/api/users/:id/sessions/:sessionId', noneRoute, async (request) => {
     adminGuard(request);
     const { id, sessionId } = request.params as { id: string; sessionId: string };
     const target = await requireTargetPerson(id);
@@ -78,7 +80,7 @@ export function registerSessionRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
-  app.delete('/api/users/:id/sessions', async (request) => {
+  app.delete('/api/users/:id/sessions', noneRoute, async (request) => {
     adminGuard(request);
     const { id } = request.params as { id: string };
     const target = await requireTargetPerson(id);

@@ -19,6 +19,7 @@
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import type {
   AdminAssistantAccess,
   AdminAssistantConversationDetail,
@@ -374,17 +375,18 @@ function requireInstanceKeyAdmin(request: FastifyRequest): User {
 }
 
 export function registerAssistantAdminRoutes(app: FastifyInstance): void {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
   // --- Instance-wide shared Cursor key (/api/admin/assistant/key[-policy]) -----
   // The key is stored encrypted and never returned: only its Cursor name, the
   // account email and who set it when. The policy flag decides whether members
   // may still use their own personal key.
 
-  app.get('/api/admin/assistant/key', async (request) => {
+  app.get('/api/admin/assistant/key', noneRoute, async (request) => {
     requireInstanceKeyAdmin(request);
     return sharedKeys.buildInstanceKeyInfo();
   });
 
-  app.put('/api/admin/assistant/key', async (request) => {
+  app.put('/api/admin/assistant/key', noneRoute, async (request) => {
     assertNotDemo('Connecting an AI key');
     const user = requireInstanceKeyAdmin(request);
     const verified = await sharedKeys.verifySharedKeyBody(request.body);
@@ -393,7 +395,7 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
     return sharedKeys.buildInstanceKeyInfo();
   });
 
-  app.delete('/api/admin/assistant/key', async (request, reply) => {
+  app.delete('/api/admin/assistant/key', noneRoute, async (request, reply) => {
     const user = requireInstanceKeyAdmin(request);
     await sharedKeys.deleteInstanceKey(user.id);
     recordAudit(user.id, 'assistant.instance_key_removed', 'instance');
@@ -401,7 +403,7 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
     return null;
   });
 
-  app.put('/api/admin/assistant/key-policy', async (request) => {
+  app.put('/api/admin/assistant/key-policy', noneRoute, async (request) => {
     assertNotDemo('Changing the AI key policy');
     const user = requireInstanceKeyAdmin(request);
     const body = parseBody(updateAssistantKeyPolicyBodySchema, request.body);
@@ -412,12 +414,12 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
 
   // --- Instance-wide keys of the other providers ----------------------------
 
-  app.get('/api/admin/assistant/providers/:provider/key', async (request) => {
+  app.get('/api/admin/assistant/providers/:provider/key', noneRoute, async (request) => {
     requireInstanceKeyAdmin(request);
     return buildProviderKeyInfo(parseKeyProvider((request.params as { provider: string }).provider), 'instance', null);
   });
 
-  app.put('/api/admin/assistant/providers/:provider/key', async (request) => {
+  app.put('/api/admin/assistant/providers/:provider/key', noneRoute, async (request) => {
     assertNotDemo('Connecting an AI key');
     const user = requireInstanceKeyAdmin(request);
     const provider = parseKeyProvider((request.params as { provider: string }).provider);
@@ -427,12 +429,12 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
     return buildProviderKeyInfo(provider, 'instance', null);
   });
 
-  app.post('/api/admin/assistant/providers/openai/models', async (request) => {
+  app.post('/api/admin/assistant/providers/openai/models', noneRoute, async (request) => {
     requireInstanceKeyAdmin(request);
     return loadOpenAiModels(request.body, { scope: 'instance' });
   });
 
-  app.delete('/api/admin/assistant/providers/:provider/key', async (request, reply) => {
+  app.delete('/api/admin/assistant/providers/:provider/key', noneRoute, async (request, reply) => {
     assertNotDemo('Disconnecting an AI key');
     const user = requireInstanceKeyAdmin(request);
     const provider = parseKeyProvider((request.params as { provider: string }).provider);
@@ -442,14 +444,14 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
     return null;
   });
 
-  app.get('/api/admin/assistant/access', async (request) => {
+  app.get('/api/admin/assistant/access', noneRoute, async (request) => {
     const { scope, spaces } = await resolveAnalyticsScope(request);
     // Names for display only; the access decision stays with the slugs. A slug without a row cannot be an administered space (listAdminSpaceSlugs joins spaces), the fallback is just defensive.
     const names = await loadSpaceNames(spaces);
     return { scope, spaces, spaceRefs: spaces.map((slug) => ({ slug, name: names.get(slug) ?? slug })) } satisfies AdminAssistantAccess;
   });
 
-  app.get('/api/admin/assistant/conversations', async (request) => {
+  app.get('/api/admin/assistant/conversations', noneRoute, async (request) => {
     const access = await resolveAnalyticsScope(request);
     const q = parseBody(conversationsQuerySchema, request.query ?? {});
     assertSpaceFilterAllowed(access, q.space);
@@ -464,7 +466,7 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
     return { ...options, items: rows.map((r) => toConversationRow(r, names)), total, scope: access.scope } satisfies AdminAssistantConversationsResponse;
   });
 
-  app.get('/api/admin/assistant/conversations/:conversationId', async (request) => {
+  app.get('/api/admin/assistant/conversations/:conversationId', noneRoute, async (request) => {
     const access = await resolveAnalyticsScope(request);
     const { conversationId } = request.params as { conversationId: string };
     if (!UUID_RE.test(conversationId)) throw notFound('assistant conversation');
@@ -580,7 +582,7 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
   });
 
   // Who opened this dialog, from the audit log. Not itself audited (reading the access log is not reading the dialog).
-  app.get('/api/admin/assistant/conversations/:conversationId/views', async (request) => {
+  app.get('/api/admin/assistant/conversations/:conversationId/views', noneRoute, async (request) => {
     const access = await resolveAnalyticsScope(request);
     const { conversationId } = request.params as { conversationId: string };
     if (!UUID_RE.test(conversationId) || !(await conversationVisible(access, conversationId))) throw notFound('assistant conversation');
@@ -604,7 +606,7 @@ export function registerAssistantAdminRoutes(app: FastifyInstance): void {
     } satisfies AdminAssistantConversationViews;
   });
 
-  app.get('/api/admin/assistant/unanswered', async (request) => {
+  app.get('/api/admin/assistant/unanswered', noneRoute, async (request) => {
     const access = await resolveAnalyticsScope(request);
     const q = parseBody(unansweredQuerySchema, request.query ?? {});
     assertSpaceFilterAllowed(access, q.space);

@@ -109,6 +109,12 @@ const ACCESS_COALESCING = { quietMs: 250, maxWaitMs: 2000 } as const;
 /** The backstop for what no trigger sees: an expired session, a lost LISTEN connection. */
 const ACCESS_RECHECK_MS = 60_000;
 
+function accessRecheckMs(): number {
+  if (process.env.FOLIO_CLUSTER_ALLOW_TEST_FAILPOINTS !== '1') return ACCESS_RECHECK_MS;
+  const ms = Number(process.env.FOLIO_CLUSTER_TEST_RECHECK_INTERVAL_MS?.trim() || ACCESS_RECHECK_MS);
+  return Number.isSafeInteger(ms) && ms >= 25 && ms <= ACCESS_RECHECK_MS ? ms : ACCESS_RECHECK_MS;
+}
+
 const HEARTBEAT_MS = 30_000;
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000, 30_000];
@@ -385,7 +391,7 @@ export async function startTreeSignal(options: TreeSignalOptions = {}): Promise<
       },
     }),
     accessCoalescer: createCoalescer({ ...ACCESS_COALESCING, onFlush: () => void recheckOpenSockets() }),
-    accessTimer: setInterval(() => void recheckOpenSockets(), ACCESS_RECHECK_MS),
+    accessTimer: setInterval(() => void recheckOpenSockets(), accessRecheckMs()),
     client: null,
     schema: 'public',
     stopped: false,

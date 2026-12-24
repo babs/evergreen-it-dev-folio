@@ -14,11 +14,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { ScimStatusInfo, ScimTokenCreated } from '../../shared/contracts.js';
 import { recordAudit } from '../audit.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { queryOne } from '../db/pool.js';
 import { assertNotDemo } from '../demo.js';
 import { notFound } from '../errors.js';
 import { publicUrlOrOrigin, requestOrigin } from '../publicUrl.js';
-import { rateLimited, retryAfterSeconds } from '../rateLimit.js';
+import { checkClusterRateLimit } from '../rateLimit.js';
 import * as providers from '../auth/providers.js';
 import type { AuthProvider } from '../auth/providers.js';
 import * as session from '../auth/session.js';
@@ -60,21 +61,23 @@ function ctxOf(request: FastifyRequest): ScimContext {
 }
 
 async function authenticate(request: FastifyRequest): Promise<void> {
-  const fail = (detail?: string): never => {
-    if (rateLimited('scim-auth-fail', request.ip, AUTH_FAIL_PER_MINUTE, 60_000)) {
-      throw new ScimError(429, 'too many failed authentication attempts', undefined, retryAfterSeconds('scim-auth-fail', request.ip, 60_000));
+  const fail = async (detail?: string): Promise<never> => {
+    const authFail = await checkClusterRateLimit('scim-auth-fail', request.ip, AUTH_FAIL_PER_MINUTE, 60_000);
+    if (authFail.limited) {
+      throw new ScimError(429, 'too many failed authentication attempts', undefined, authFail.retryAfterSeconds);
     }
     throw scimUnauthorized(detail);
   };
   const header = request.headers.authorization;
   const match = typeof header === 'string' ? /^Bearer\s+(\S+)\s*$/i.exec(header) : null;
-  if (!match) return fail();
+  if (!match) return await fail();
   const token = await tokens.resolveScimToken(match[1]);
-  if (!token) return fail('the SCIM token is unknown or revoked');
+  if (!token) return await fail('the SCIM token is unknown or revoked');
   const provider = await providers.getProviderById(token.providerId);
-  if (!provider) return fail('the SCIM token is unknown or revoked');
-  if (rateLimited('scim', token.id, ratePerMinute(), 60_000)) {
-    throw new ScimError(429, 'too many requests', undefined, retryAfterSeconds('scim', token.id, 60_000));
+  if (!provider) return await fail('the SCIM token is unknown or revoked');
+  const limit = await checkClusterRateLimit('scim', token.id, ratePerMinute(), 60_000);
+  if (limit.limited) {
+    throw new ScimError(429, 'too many requests', undefined, limit.retryAfterSeconds);
   }
   await tokens.touchScimToken(token.id);
   contexts.set(request, { provider, tokenId: token.id, baseUrl: scimBaseUrl(request) });
@@ -129,64 +132,65 @@ export async function registerScimRoutes(app: FastifyInstance): Promise<void> {
         await authenticate(request);
       });
 
+      const noneRoute = clusterRoute({ kind: 'none' }, 'none');
       // --- discovery ---
-      scope.get('/ServiceProviderConfig', async (request, reply) => send(reply, 200, serviceProviderConfig(scimBaseUrl(request))));
-      scope.get('/ResourceTypes', async (request, reply) => {
+      scope.get('/ServiceProviderConfig', noneRoute, async (request, reply) => send(reply, 200, serviceProviderConfig(scimBaseUrl(request))));
+      scope.get('/ResourceTypes', noneRoute, async (request, reply) => {
         const list = resourceTypes(scimBaseUrl(request));
         return send(reply, 200, { schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'], totalResults: list.length, startIndex: 1, itemsPerPage: list.length, Resources: list });
       });
-      scope.get('/ResourceTypes/:id', async (request, reply) => {
+      scope.get('/ResourceTypes/:id', noneRoute, async (request, reply) => {
         const found = resourceTypes(scimBaseUrl(request)).find((r) => r.id === (request.params as { id: string }).id);
         if (!found) throw scimNotFound('resource type');
         return send(reply, 200, found);
       });
-      scope.get('/Schemas', async (request, reply) => {
+      scope.get('/Schemas', noneRoute, async (request, reply) => {
         const list = schemaDocuments(scimBaseUrl(request));
         return send(reply, 200, { schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'], totalResults: list.length, startIndex: 1, itemsPerPage: list.length, Resources: list });
       });
-      scope.get('/Schemas/:id', async (request, reply) => {
+      scope.get('/Schemas/:id', noneRoute, async (request, reply) => {
         const found = schemaDocuments(scimBaseUrl(request)).find((r) => r.id === (request.params as { id: string }).id);
         if (!found) throw scimNotFound('schema');
         return send(reply, 200, found);
       });
 
       // --- Users ---
-      scope.get('/Users', async (request, reply) => {
+      scope.get('/Users', noneRoute, async (request, reply) => {
         const terms = parseScimFilter((request.query as { filter?: string }).filter);
         return send(reply, 200, await listScimUsers(ctxOf(request), terms, pageOf(request)));
       });
-      scope.post('/Users', async (request, reply) => {
+      scope.post('/Users', noneRoute, async (request, reply) => {
         const user = await createScimUser(ctxOf(request), request.body);
         reply.header('Location', (user.meta as { location: string }).location);
         return send(reply, 201, user);
       });
-      scope.get('/Users/:id', async (request, reply) => send(reply, 200, await getScimUser(ctxOf(request), (request.params as { id: string }).id)));
-      scope.put('/Users/:id', async (request, reply) => send(reply, 200, await replaceScimUser(ctxOf(request), (request.params as { id: string }).id, request.body)));
-      scope.patch('/Users/:id', async (request, reply) => send(reply, 200, await patchScimUser(ctxOf(request), (request.params as { id: string }).id, request.body)));
-      scope.delete('/Users/:id', async (request, reply) => {
+      scope.get('/Users/:id', noneRoute, async (request, reply) => send(reply, 200, await getScimUser(ctxOf(request), (request.params as { id: string }).id)));
+      scope.put('/Users/:id', noneRoute, async (request, reply) => send(reply, 200, await replaceScimUser(ctxOf(request), (request.params as { id: string }).id, request.body)));
+      scope.patch('/Users/:id', noneRoute, async (request, reply) => send(reply, 200, await patchScimUser(ctxOf(request), (request.params as { id: string }).id, request.body)));
+      scope.delete('/Users/:id', noneRoute, async (request, reply) => {
         await deleteScimUser(ctxOf(request), (request.params as { id: string }).id);
         return send(reply, 204);
       });
 
       // --- Groups ---
-      scope.get('/Groups', async (request, reply) => {
+      scope.get('/Groups', noneRoute, async (request, reply) => {
         const terms = parseScimFilter((request.query as { filter?: string }).filter);
         return send(reply, 200, await listScimGroups(ctxOf(request), terms, pageOf(request), { excludeMembers: excludesMembers(request) }));
       });
-      scope.post('/Groups', async (request, reply) => {
+      scope.post('/Groups', noneRoute, async (request, reply) => {
         const group = await createScimGroup(ctxOf(request), request.body);
         reply.header('Location', (group.meta as { location: string }).location);
         return send(reply, 201, group);
       });
-      scope.get('/Groups/:id', async (request, reply) =>
+      scope.get('/Groups/:id', noneRoute, async (request, reply) =>
         send(reply, 200, await getScimGroup(ctxOf(request), (request.params as { id: string }).id, { excludeMembers: excludesMembers(request) })),
       );
-      scope.put('/Groups/:id', async (request, reply) => send(reply, 200, await replaceScimGroup(ctxOf(request), (request.params as { id: string }).id, request.body)));
-      scope.patch('/Groups/:id', async (request, reply) => {
+      scope.put('/Groups/:id', noneRoute, async (request, reply) => send(reply, 200, await replaceScimGroup(ctxOf(request), (request.params as { id: string }).id, request.body)));
+      scope.patch('/Groups/:id', noneRoute, async (request, reply) => {
         const group = await patchScimGroup(ctxOf(request), (request.params as { id: string }).id, request.body);
         return group ? send(reply, 200, group) : send(reply, 204);
       });
-      scope.delete('/Groups/:id', async (request, reply) => {
+      scope.delete('/Groups/:id', noneRoute, async (request, reply) => {
         await deleteScimGroup(ctxOf(request), (request.params as { id: string }).id);
         return send(reply, 204);
       });
@@ -229,9 +233,10 @@ async function requireProvider(request: FastifyRequest): Promise<AuthProvider> {
 
 /** Inside the session scope (cookie + instance admin). */
 export function registerScimAdminRoutes(app: FastifyInstance): void {
-  app.get('/api/admin/auth/providers/:id/scim', async (request): Promise<ScimStatusInfo> => statusFor(await requireProvider(request), request));
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/admin/auth/providers/:id/scim', noneRoute, async (request): Promise<ScimStatusInfo> => statusFor(await requireProvider(request), request));
 
-  app.post('/api/admin/auth/providers/:id/scim/token', async (request): Promise<ScimTokenCreated> => {
+  app.post('/api/admin/auth/providers/:id/scim/token', noneRoute, async (request): Promise<ScimTokenCreated> => {
     const provider = await requireProvider(request);
     assertNotDemo('Configuring SCIM provisioning');
     const issued = await tokens.issueScimToken(provider.id, request.authUser!.id);
@@ -246,7 +251,7 @@ export function registerScimAdminRoutes(app: FastifyInstance): void {
     return { token: issued.token, jitDisabled, status: await statusFor(fresh, request) };
   });
 
-  app.delete('/api/admin/auth/providers/:id/scim/token', async (request): Promise<ScimStatusInfo> => {
+  app.delete('/api/admin/auth/providers/:id/scim/token', noneRoute, async (request): Promise<ScimStatusInfo> => {
     const provider = await requireProvider(request);
     assertNotDemo('Configuring SCIM provisioning');
     if (await tokens.revokeScimToken(provider.id)) recordAudit(request.authUser!.id, 'scim.token_revoke', provider.slug);

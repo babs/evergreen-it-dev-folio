@@ -4,10 +4,10 @@
  * PageDoc payload, the title / icon written into the manifest, and the read
  * model MCP read_page returns. Authorization is the caller's job.
  */
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ArtifactManifest, ArtifactPayload, ArtifactPublishBody, ArtifactPublishResult, PageMeta } from '../../shared/contracts.js';
 import { recordAudit } from '../audit.js';
+import * as spaceFs from '../cluster/spaceFs.js';
 import { badRequest } from '../errors.js';
 import * as gitSync from '../gitSync.js';
 import * as storage from '../storage.js';
@@ -159,7 +159,7 @@ export async function artifactReadModel(entry: PageIndexEntry): Promise<{
   if (info.manifest.type !== 'embed' && info.manifest.entry) {
     const abs = await resolveBundleFile(entry.absPath, info.manifest.entry);
     if (abs) {
-      const html = await fs.readFile(abs, 'utf8').catch(() => '');
+      const html = (await spaceFs.readTextFileOptional(abs)) ?? '';
       out.entryTruncated = html.length > READ_ENTRY_MAX_CHARS;
       out.entryHtml = out.entryTruncated ? html.slice(0, READ_ENTRY_MAX_CHARS) : html;
     }

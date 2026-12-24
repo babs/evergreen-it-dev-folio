@@ -42,7 +42,6 @@
  */
 import { readManifestText, writeManifestFile } from './artifact/bundle.js';
 import { ARTIFACT_MANIFEST_FILE } from './artifact/manifest.js';
-import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { matter } from '../shared/frontMatter.js';
 import type { Nodes, Root, Text } from 'mdast';
@@ -53,7 +52,8 @@ import * as session from './auth/session.js';
 import * as collab from './collab.js';
 import { query } from './db/pool.js';
 import { withSpaceLock } from './db/redis.js';
-import { readRepoTextFileOptional } from './cluster/lateWrite.js';
+import * as spaceFs from './cluster/spaceFs.js';
+import { spaceTx } from './cluster/spaceTx.js';
 import { badRequest, notFound } from './errors.js';
 import * as git from './git.js';
 import * as gitSync from './gitSync.js';
@@ -577,7 +577,7 @@ async function renameOwnPropertyTag(entry: storage.PageIndexEntry, from: string,
   if (renamed === undefined) return undefined;
   const next = unwrapSidecar(renamed);
   await putSidecarText(root, entry.relPath, next);
-  await query('UPDATE pages_index SET updated_at = $2 WHERE id = $1', [entry.id, new Date().toISOString()]);
+  await spaceTx(entry.space, () => query('UPDATE pages_index SET updated_at = $2 WHERE id = $1', [entry.id, new Date().toISOString()]));
   await storage.reindexSidecarProperties(entry, parseSidecar(next).data);
   return path.join(root, ...sidecarRelPath(entry.relPath).split('/'));
 }
@@ -586,7 +586,7 @@ async function renameOwnPropertyTag(entry: storage.PageIndexEntry, from: string,
 async function renamePageTag(entry: storage.PageIndexEntry, from: string, to: string): Promise<boolean> {
   // A room still closing has not written its last text to the file yet: read after it has.
   await collab.roomSettled(entry.id);
-  const raw = await readRepoTextFileOptional(entry.absPath);
+  const raw = await spaceFs.readTextFileOptional(entry.absPath);
   if (raw === undefined) return false;
   let fileBody: string;
   try {
@@ -601,13 +601,13 @@ async function renamePageTag(entry: storage.PageIndexEntry, from: string, to: st
   if (nextBody.renamed === 0 && nextRaw === undefined) return false;
 
   // Front matter first (outside the collaborative text; the body write below merges with the file as it is then).
-  if (nextRaw !== undefined) await storage.writeFileAtomic(entry.absPath, nextRaw);
+  if (nextRaw !== undefined) await spaceFs.writeFileAtomic(entry.absPath, nextRaw);
   if (nextBody.renamed > 0) {
     await collab.editDocBody(entry.id, nextBody.body);
     await collab.flushDoc(entry.id);
   } else {
     // Only the front matter changed: rebuild the page's index rows and stamp the change.
-    await query('UPDATE pages_index SET updated_at = $2 WHERE id = $1', [entry.id, new Date().toISOString()]);
+    await spaceTx(entry.space, () => query('UPDATE pages_index SET updated_at = $2 WHERE id = $1', [entry.id, new Date().toISOString()]));
     await reindexSavedPage({ id: entry.id, space: entry.space, relPath: entry.relPath }, currentBody, matter(nextRaw!, {}).data as Record<string, unknown>);
   }
   return true;

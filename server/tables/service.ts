@@ -25,10 +25,9 @@
  * collab.ts's copy is expected to be kept in sync with it by hand.
  */
 import { withSpaceWrite } from '../spaceWrites.js';
-import fs from 'node:fs/promises';
 import { badRequest, notFound, pageSaving } from '../errors.js';
 import * as storage from '../storage.js';
-import { readRepoTextFileOptional } from '../cluster/lateWrite.js';
+import * as spaceFs from '../cluster/spaceFs.js';
 import * as collab from '../collab.js';
 import { translitSlug } from '../translit.js';
 import {
@@ -295,7 +294,7 @@ export async function getTableSnapshot(pageId: string): Promise<TableSnapshot> {
  */
 export async function readTableMarkdown(pageId: string): Promise<string> {
   const [entry, doc] = await Promise.all([storage.requireEntry(pageId), loadDoc(pageId)]);
-  const prev = await readRepoTextFileOptional(entry.absPath);
+  const prev = await spaceFs.readTextFileOptional(entry.absPath);
   return storage.composeTableFile(doc, entry, prev);
 }
 

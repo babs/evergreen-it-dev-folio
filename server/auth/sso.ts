@@ -22,10 +22,11 @@
  * groups are synced to Folio groups (groupSync.ts), when the provider has that switched on.
  */
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { SsoProviderPublic, SsoTestResult } from '../../shared/contracts.js';
 import { HttpError } from '../errors.js';
 import { recordAudit } from '../audit.js';
+import { deriveSecretKey, SECRET_KEY_LABELS } from '../secretCrypto.js';
 import { publicUrlOrOrigin, requestOrigin } from '../publicUrl.js';
 import { resolveTextLanguage, serverText } from '../serverText.js';
 import * as invites from '../invites.js';
@@ -271,7 +272,7 @@ export async function publicProviders(): Promise<SsoProviderPublic[]> {
 const processKeys = new Map<string, Buffer>();
 function flowKey(purpose: string): Buffer {
   const secret = process.env.FOLIO_SECRET;
-  if (secret) return createHash('sha256').update(`${purpose}:${secret}`).digest();
+  if (secret) return deriveSecretKey(`${SECRET_KEY_LABELS.ssoCookie}:${purpose}`, 32, secret);
   // Without FOLIO_SECRET a per-process key: a restart only invalidates sign-ins that are in flight.
   let key = processKeys.get(purpose);
   if (!key) {

@@ -8,9 +8,11 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { AssistantCodexLoginState } from '../../shared/contracts.js';
+import * as cluster from '../cluster/index.js';
+import { poolQuery } from '../db/pool.js';
 import { assertCodexEnabled } from './providerFlags.js';
 import {
-  CODEX_RUN_ROOT,
+  resolveCodexRunRoot,
   buildCodexChildEnv,
   createCodexRunDirs,
   parseChatgptAuthJson,
@@ -66,6 +68,7 @@ export function safeCliText(raw: string, max = ERROR_MAX_CHARS): string {
 }
 
 interface ActiveLogin {
+  userId: string;
   state: AssistantCodexLoginState;
   child: ChildProcess | null;
   dirs: CodexRunDirs | null;
@@ -76,6 +79,32 @@ interface ActiveLogin {
 }
 
 const logins = new Map<string, ActiveLogin>();
+
+async function upsertClusterCodexLogin(userId: string): Promise<void> {
+  const podId = cluster.currentPodId();
+  if (!podId) return;
+  await poolQuery(
+    `INSERT INTO cluster_codex_logins (user_id, pod_id, expires_at)
+     VALUES ($1, $2, now() + interval '20 minutes')
+     ON CONFLICT (user_id) DO UPDATE SET pod_id = EXCLUDED.pod_id, expires_at = EXCLUDED.expires_at`,
+    [userId, podId],
+  ).catch(() => undefined);
+}
+
+function refreshClusterCodexLoginExpiry(userId: string): void {
+  const podId = cluster.currentPodId();
+  if (!podId) return;
+  void poolQuery(
+    `UPDATE cluster_codex_logins SET expires_at = now() + make_interval(secs => $3) WHERE user_id = $1 AND pod_id = $2`,
+    [userId, podId, Math.ceil(RESULT_KEPT_MS / 1000)],
+  ).catch(() => undefined);
+}
+
+function deleteClusterCodexLogin(userId: string): void {
+  const podId = cluster.currentPodId();
+  if (!podId) return;
+  void poolQuery(`DELETE FROM cluster_codex_logins WHERE user_id = $1 AND pod_id = $2`, [userId, podId]).catch(() => undefined);
+}
 
 export interface CodexLoginDeps {
   /** Stores the new auth.json (encrypted) for the user. Runs inside the user's lock. */
@@ -102,6 +131,8 @@ function endLogin(entry: ActiveLogin): void {
   const dirs = entry.dirs;
   entry.dirs = null;
   if (dirs) void removeCodexRunDirs(dirs);
+  // Keep the cluster routing row alive for RESULT_KEPT_MS on connected/failed so cross-pod polling observes the outcome.
+  if (!entry.cancelled) refreshClusterCodexLoginExpiry(entry.userId);
 }
 
 function fail(entry: ActiveLogin, message: string): void {
@@ -115,6 +146,7 @@ export function getCodexLoginState(userId: string): AssistantCodexLoginState {
   if (!entry) return { status: 'idle' };
   if (entry.finishedAt !== null && Date.now() - entry.finishedAt > RESULT_KEPT_MS) {
     logins.delete(userId);
+    deleteClusterCodexLogin(userId);
     return { status: 'idle' };
   }
   return copy(entry.state);
@@ -130,17 +162,20 @@ export async function startCodexLogin(userId: string, deps: CodexLoginDeps): Pro
 
   const startedAt = Date.now();
   // Registered before the first await, so a second POST in the meantime sees this login and returns it.
-  const entry: ActiveLogin = { state: { status: 'pending' }, child: null, dirs: null, timer: null, output: '', cancelled: false, finishedAt: null };
+  const entry: ActiveLogin = { userId, state: { status: 'pending' }, child: null, dirs: null, timer: null, output: '', cancelled: false, finishedAt: null };
   logins.set(userId, entry);
+  await upsertClusterCodexLogin(userId);
   let dirs: CodexRunDirs;
   try {
-    dirs = await createCodexRunDirs(deps.base ?? CODEX_RUN_ROOT);
+    dirs = await createCodexRunDirs(deps.base ?? resolveCodexRunRoot());
   } catch (error) {
     if (logins.get(userId) === entry) logins.delete(userId);
+    deleteClusterCodexLogin(userId);
     throw error;
   }
   if (entry.cancelled) {
     await removeCodexRunDirs(dirs);
+    deleteClusterCodexLogin(userId);
     return { status: 'idle' };
   }
   entry.dirs = dirs;
@@ -236,10 +271,14 @@ async function finishLogin(userId: string, entry: ActiveLogin, code: number | nu
 /** Cancels the pending login of a user, and forgets a finished one. */
 export function cancelCodexLogin(userId: string): void {
   const entry = logins.get(userId);
-  if (!entry) return;
+  if (!entry) {
+    deleteClusterCodexLogin(userId);
+    return;
+  }
   entry.cancelled = true;
   endLogin(entry);
   logins.delete(userId);
+  deleteClusterCodexLogin(userId);
 }
 
 /** Server shutdown: no child process and no auth.json outlives it. */

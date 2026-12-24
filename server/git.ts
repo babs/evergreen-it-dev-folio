@@ -1,14 +1,13 @@
 /**
  * Git operations (round 3 "git-native spaces"). Every call shells out to the
- * system `git` via execFile with an args ARRAY — never a shell string, so
- * nothing a user supplies (branch name, path, message) can be interpreted
- * by a shell. All ops that touch a space's working tree are expected to be
- * called from inside that space's Redis advisory lock (server/db/redis.ts's
- * withSpaceLock) by the caller (server/storage.ts / server/gitSync.ts).
+ * system `git` via server/cluster/gitExec.ts (args ARRAY, clean env, process-group
+ * tracking, SSRF/ownership guards) — never a shell string, so nothing a user
+ * supplies (branch name, path, message) can be interpreted by a shell. All ops
+ * that touch a space's working tree are expected to be called from inside that
+ * space's Redis advisory lock (server/db/redis.ts's withSpaceLock) by the
+ * caller (server/storage.ts / server/gitSync.ts).
  */
-import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { promisify } from 'node:util';
 import { appendFile, lstat, mkdir, readdir, stat, readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -23,9 +22,13 @@ export const ATOMIC_TEMP_PATHSPEC = ':(exclude,glob)**/.*.tmp';
 // commit with nothing in it.
 import type { PageHistoryEntry } from '../shared/contracts.js';
 import { hasUrlUserinfo, redactUrlUserinfo } from '../shared/redactUrl.js';
+import { appendGitConfig, spawnGit } from './cluster/gitExec.js';
+export { finishRunningGit } from './cluster/gitExec.js';
+import * as cluster from './cluster/index.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import { badRequest } from './errors.js';
 
-const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 60_000;
 const MAX_BUFFER = 64 * 1024 * 1024;
 
@@ -50,55 +53,32 @@ export class GitError extends Error {
   }
 }
 
-/** Git processes started here that may hold lock files. */
-const runningGit = new Set<ChildProcess>();
-
-function trackGit(child: ChildProcess): void {
-  runningGit.add(child);
-  const done = () => runningGit.delete(child);
-  child.once('exit', done).once('error', done);
-}
-
-/**
- * Shutdown: a git still running when the process exits is SIGKILLed by the container and leaves its lock files.
- * Waits up to `waitMs`, then sends SIGTERM, on which git removes them itself.
- */
-export async function finishRunningGit(waitMs: number): Promise<void> {
-  const exited = (ms: number) => {
-    let timer: NodeJS.Timeout | undefined;
-    return Promise.race([
-      Promise.all([...runningGit].map((child) => new Promise((resolve) => child.once('exit', resolve).once('error', resolve)))),
-      new Promise((resolve) => (timer = setTimeout(resolve, ms))),
-    ]).finally(() => clearTimeout(timer));
-  };
-  await exited(waitMs);
-  if (runningGit.size === 0) return;
-  for (const child of runningGit) child.kill('SIGTERM');
-  await exited(1_000);
-}
-
 async function execGit(
   cwd: string,
   args: string[],
   env?: NodeJS.ProcessEnv,
   timeoutMs: number = GIT_TIMEOUT_MS,
   signal?: AbortSignal,
+  extra?: { mode?: 'space' | 'no-space'; remoteUrl?: string },
 ): Promise<{ stdout: string; stderr: string }> {
   signal?.throwIfAborted();
   try {
-    const running = execFileAsync('git', args, {
+    const { stdout, stderr } = await spawnGit({
       cwd,
-      timeout: timeoutMs,
+      args,
+      timeoutMs,
       signal,
       maxBuffer: MAX_BUFFER,
-      env: { ...process.env, ...env },
+      encoding: 'utf8',
+      env,
+      mode: extra?.mode,
+      remoteUrl: extra?.remoteUrl,
     });
-    trackGit(running.child);
-    const { stdout, stderr } = await running;
     return { stdout, stderr };
   } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     signal?.throwIfAborted();
-    const e = err as { stdout?: string; stderr?: string; message: string };
+    const e = err as { stderr?: string; message: string };
     throw new GitError(args, e.stderr?.trim() ? e.stderr : e.message);
   }
 }
@@ -117,7 +97,8 @@ export async function isGitRepo(dir: string): Promise<boolean> {
   try {
     await stat(path.join(dir, '.git'));
     return true;
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return false;
   }
 }
@@ -513,30 +494,30 @@ export async function clone(
   assertRemoteAllowed(repoUrl);
   const env = remoteAuthEnv(askpassScript, spaceSlug, undefined, repoUrl);
   const args = ['clone', '--progress', '--filter=blob:none', '--branch', branch, '--single-branch', repoUrl, destDir];
-  if (!onProgress) {
-    await execGit('.', args, env, CLONE_TIMEOUT_MS);
-    return;
-  }
-  await new Promise<void>((resolve, reject) => {
-    let stderr = '';
-    const child = execFile('git', args, {
+  try {
+    await spawnGit({
       cwd: '.',
-      timeout: CLONE_TIMEOUT_MS,
+      args,
+      env,
+      timeoutMs: CLONE_TIMEOUT_MS,
       maxBuffer: MAX_BUFFER,
-      env: { ...process.env, ...env },
-    }, (err) => {
-      if (err) reject(new GitError(args, stderr.trim() || err.message));
-      else resolve();
+      encoding: 'utf8',
+      mode: 'no-space',
+      remoteUrl: repoUrl,
+      onStderrChunk: onProgress
+        ? (chunk) => {
+            const text = chunk.toString('utf8');
+            for (const match of text.matchAll(/(?:Receiving objects|Resolving deltas):\s*(\d+)%/g)) {
+              onProgress(Math.max(1, Math.min(100, Number(match[1]))));
+            }
+          }
+        : undefined,
     });
-    trackGit(child);
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      const text = String(chunk);
-      stderr += text;
-      for (const match of text.matchAll(/(?:Receiving objects|Resolving deltas):\s*(\d+)%/g)) {
-        onProgress(Math.max(1, Math.min(100, Number(match[1]))));
-      }
-    });
-  });
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    const e = err as { stderr?: string; message: string };
+    throw new GitError(args, e.stderr?.trim() ? e.stderr : e.message);
+  }
 }
 
 /**
@@ -551,7 +532,7 @@ export async function clone(
 export async function isEmptyRemote(repoUrl: string, askpassScript?: string, spaceSlug?: string, oneoffToken?: string): Promise<boolean> {
   assertRemoteAllowed(repoUrl);
   const env = remoteAuthEnv(askpassScript, spaceSlug, oneoffToken, repoUrl);
-  const { stdout } = await execGit('.', ['ls-remote', repoUrl], env);
+  const { stdout } = await execGit('.', ['ls-remote', repoUrl], env, GIT_TIMEOUT_MS, undefined, { mode: 'no-space', remoteUrl: repoUrl });
   return stdout.trim() === '';
 }
 
@@ -575,12 +556,12 @@ export async function cloneEmptyAndBootstrap(
 ): Promise<void> {
   assertRemoteAllowed(repoUrl);
   const env = remoteAuthEnv(askpassScript, spaceSlug, undefined, repoUrl);
-  await execGit('.', ['clone', repoUrl, destDir], env);
+  await execGit('.', ['clone', repoUrl, destDir], env, GIT_TIMEOUT_MS, undefined, { mode: 'no-space', remoteUrl: repoUrl });
   await execGit(destDir, ['checkout', '-b', branch]);
   const { writeFile } = await import('node:fs/promises');
   await writeFile(path.join(destDir, 'README.md'), readmeContent, 'utf8');
   await commitAll(destDir, 'init: bootstrap content repo', FOLIO_COMMITTER);
-  await execGit(destDir, ['push', '-u', 'origin', branch], env);
+  await execGit(destDir, ['push', '-u', 'origin', branch], env, GIT_TIMEOUT_MS, undefined, { remoteUrl: repoUrl });
 }
 
 const BRANCHES_TIMEOUT_MS = 15_000;
@@ -613,7 +594,7 @@ export async function listRemoteBranches(repoUrl: string, token?: string): Promi
     const host = expectedAskpassHost(repoUrl);
     if (host) env.FOLIO_ASKPASS_HOST = host;
   }
-  const { stdout } = await execGit('.', ['ls-remote', '--symref', repoUrl], env, BRANCHES_TIMEOUT_MS);
+  const { stdout } = await execGit('.', ['ls-remote', '--symref', repoUrl], env, BRANCHES_TIMEOUT_MS, undefined, { mode: 'no-space', remoteUrl: repoUrl });
 
   let defaultBranch: string | null = null;
   const branches: string[] = [];
@@ -649,7 +630,8 @@ export async function resolveRemoteDefaultBranch(repoUrl: string, token?: string
     const { branches, defaultBranch } = await listRemoteBranches(repoUrl, token);
     // An empty remote can advertise an unborn HEAD; only a branch that really exists counts.
     return defaultBranch && branches.includes(defaultBranch) ? defaultBranch : null;
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return null;
   }
 }
@@ -681,25 +663,6 @@ export async function commitAndPushIfRemote(
  * GIT_ASKPASS is the only source of credentials. Git asks helpers BEFORE askpass and, after a successful
  * authentication, stores `x-access-token:<token>` in them: a stale or wrong token would then be silently
  * replaced by a cached one, and tokens would leak into the user's keychain. An empty `credential.helper`
- * value resets the helper list. Appended after any GIT_CONFIG_COUNT entries already in the environment so
- * they are preserved (and ours is applied last).
- */
-function appendGitConfig(env: NodeJS.ProcessEnv, entries: ReadonlyArray<readonly [string, string]>): void {
-  const parsed = Number.parseInt(env.GIT_CONFIG_COUNT ?? process.env.GIT_CONFIG_COUNT ?? '0', 10);
-  let n = Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
-  for (const [key, value] of entries) {
-    env[`GIT_CONFIG_KEY_${n}`] = key;
-    env[`GIT_CONFIG_VALUE_${n}`] = value;
-    n += 1;
-  }
-  env.GIT_CONFIG_COUNT = String(n);
-}
-
-/**
- * Makes git skip every configured credential helper (macOS keychain, Windows GCM, libsecret, ...) so
- * GIT_ASKPASS is the only source of credentials. Git asks helpers BEFORE askpass and, after a successful
- * authentication, stores `x-access-token:<token>` in them: a stale or wrong token would then be silently
- * replaced by a cached one, and tokens would leak into the user's keychain. An empty `credential.helper`
  * value resets the helper list.
  *
  * Also `http.followRedirects=false`: a remote that answers 302 to another host must not be followed with
@@ -720,7 +683,8 @@ export function expectedAskpassHost(repoUrl: string): string | null {
   if (!/^https?:\/\//i.test(repoUrl)) return null;
   try {
     return new URL(repoUrl).host.toLowerCase() || null;
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return null;
   }
 }
@@ -887,7 +851,8 @@ export async function fileMatchesCommit(dir: string, rev: string, relPath: strin
     const worktree = await execGit(dir, ['hash-object', '--', relPath]);
     const committed = await execGit(dir, ['rev-parse', `${rev}:${relPath}`]);
     return worktree.stdout.trim() !== '' && worktree.stdout.trim() === committed.stdout.trim();
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return false;
   }
 }
@@ -936,7 +901,8 @@ export async function aheadBehind(dir: string, branch: string): Promise<{ ahead:
       .split(/\s+/)
       .map((n) => Number(n) || 0);
     return { ahead: ahead ?? 0, behind: behind ?? 0 };
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return { ahead: 0, behind: 0 };
   }
 }
@@ -1045,15 +1011,17 @@ export async function showFileBytesAt(
 ): Promise<Buffer> {
   const object = fileAt(sha, relPath);
   try {
-    const { stdout } = await execFileAsync('git', ['show', object], {
+    const { stdout } = await spawnGit({
       cwd: dir,
-      timeout: GIT_TIMEOUT_MS,
+      args: ['show', object],
+      timeoutMs: GIT_TIMEOUT_MS,
       maxBuffer: MAX_BUFFER,
       encoding: 'buffer',
-      env: { ...process.env, ...remoteAuthEnv(askpassScript, spaceSlug) },
+      env: remoteAuthEnv(askpassScript, spaceSlug),
     });
     return stdout;
   } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     const e = err as { stderr?: Buffer | string; message: string };
     throw new GitError(['show', object], e.stderr ? e.stderr.toString() : e.message);
   }
@@ -1094,14 +1062,24 @@ export async function fileSizeAt(dir: string, sha: string, relPath: string, askp
 export async function listConflictedFiles(dir: string): Promise<string[]> {
   const args = ['grep', '-l', '-E', '^<<<<<<< |^>>>>>>> '];
   try {
-    const { stdout } = await execFileAsync('git', args, { cwd: dir, timeout: GIT_TIMEOUT_MS, maxBuffer: MAX_BUFFER });
-    return stdout
+    const res = await spawnGit({
+      cwd: dir,
+      args,
+      timeoutMs: GIT_TIMEOUT_MS,
+      maxBuffer: MAX_BUFFER,
+      encoding: 'utf8',
+      allowNonZeroExit: true,
+    });
+    if (res.exitCode === 1 && !res.stderr.trim()) return []; // no matches — not a failure
+    if (res.exitCode !== 0) throw new GitError(args, res.stderr.trim() || `exit code ${res.exitCode}`);
+    return res.stdout
       .split('\n')
       .map((l) => l.trim())
       .filter(Boolean);
   } catch (err) {
-    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-    if (e.code === 1 && !e.stderr?.trim()) return []; // no matches — not a failure
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    if (err instanceof GitError) throw err;
+    const e = err as { stderr?: string; message?: string };
     throw new GitError(args, e.stderr?.trim() || e.message || String(err));
   }
 }
@@ -1327,14 +1305,21 @@ export async function recordMergeConflicts(dir: string): Promise<ConflictRecord[
 
 /** Binary-safe `git cat-file blob <sha>`. */
 export async function readBlob(dir: string, sha: string, askpassScript?: string, spaceSlug?: string): Promise<Buffer> {
-  const { stdout } = await execFileAsync('git', ['cat-file', 'blob', sha], {
-    cwd: dir,
-    timeout: GIT_TIMEOUT_MS,
-    maxBuffer: MAX_BUFFER,
-    encoding: 'buffer',
-    env: { ...process.env, ...remoteAuthEnv(askpassScript, spaceSlug) },
-  });
-  return stdout;
+  try {
+    const { stdout } = await spawnGit({
+      cwd: dir,
+      args: ['cat-file', 'blob', sha],
+      timeoutMs: GIT_TIMEOUT_MS,
+      maxBuffer: MAX_BUFFER,
+      encoding: 'buffer',
+      env: remoteAuthEnv(askpassScript, spaceSlug),
+    });
+    return stdout;
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    const e = err as { stderr?: Buffer | string; message: string };
+    throw new GitError(['cat-file', 'blob', sha], e.stderr ? e.stderr.toString() : e.message);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,9 +1595,15 @@ const publishedCache = new Map<string, { key: string; published: Set<string> }>(
 async function hashFiles(dir: string, paths: readonly string[], signal?: AbortSignal): Promise<Map<string, string>> {
   const listed = paths.filter((p) => !/[\r\n]/.test(p));
   if (listed.length === 0) return new Map();
-  const running = execFileAsync('git', ['hash-object', '--stdin-paths'], { cwd: dir, timeout: GIT_TIMEOUT_MS, signal, maxBuffer: MAX_BUFFER });
-  running.child.stdin!.end(listed.map((p) => `${p.startsWith('"') ? './' : ''}${p}\n`).join(''));
-  const hashes = (await running).stdout.split('\n');
+  const { stdout } = await spawnGit({
+    cwd: dir,
+    args: ['hash-object', '--stdin-paths'],
+    input: listed.map((p) => `${p.startsWith('"') ? './' : ''}${p}\n`).join(''),
+    timeoutMs: GIT_TIMEOUT_MS,
+    signal,
+    maxBuffer: MAX_BUFFER,
+  });
+  const hashes = stdout.split('\n');
   return new Map(listed.map((p, i) => [p, hashes[i]!]));
 }
 
@@ -1622,6 +1613,13 @@ function foldersOf(p: string): string[] {
   return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join('/'));
 }
 
+function assertClusterSpaceLease(dir: string): void {
+  spaceFs.assertPathAllowed(dir);
+  if (!cluster.isClusterMode()) return;
+  const space = spaceFs.spaceSlugForPath(dir);
+  if (space && !cluster.getHeldLease(space)) throw new SpaceOwnershipLostError(space);
+}
+
 /**
  * Local restricted files an incoming change would destroy (git overwrites ignored files without a word): moved under
  * `.git/folio-held`. That is a file at the same path, a directory at it, a file or symlink where one of its folders is,
@@ -1629,6 +1627,7 @@ function foldersOf(p: string): string[] {
  */
 async function holdRestricted(dir: string, set: RestrictedSet | null, incoming: readonly string[]): Promise<string[]> {
   if (!set || isEmptySet(set) || incoming.length === 0) return [];
+  assertClusterSpaceLease(dir);
   const { mkdir, rename } = await import('node:fs/promises');
   const heldRoot = await heldRootOf(dir);
   const names = new Set(incoming.map((p) => p.toLowerCase()));
@@ -1644,12 +1643,24 @@ async function holdRestricted(dir: string, set: RestrictedSet | null, incoming: 
   const held: string[] = [];
   try {
     for (const p of local) {
+      assertClusterSpaceLease(dir);
       await mkdir(path.dirname(path.join(heldRoot, p)), { recursive: true });
+      assertClusterSpaceLease(dir);
       await rename(path.join(dir, p), path.join(heldRoot, p));
       held.push(p);
     }
   } catch (err) {
-    for (const p of held) await rename(path.join(heldRoot, p), path.join(dir, p)).catch(() => undefined);
+    // On ownership loss, leave already-held files under .git/folio-held for recovery instead of overwriting the new owner.
+    if (!(err instanceof SpaceOwnershipLostError)) {
+      for (const p of held) {
+        try {
+          assertClusterSpaceLease(dir);
+        } catch {
+          break;
+        }
+        await rename(path.join(heldRoot, p), path.join(dir, p)).catch(() => undefined);
+      }
+    }
     throw err;
   }
   return held;
@@ -1672,9 +1683,18 @@ export async function canPutBack(dir: string, repoRel: string): Promise<boolean>
 /** What the remote brought to `repoRel` (or to a folder of it): its blob, and the commit and author that put it there. */
 export async function pushedAt(dir: string, repoRel: string): Promise<{ incoming?: string; commit?: string; author?: string }> {
   for (const at of [repoRel, ...foldersOf(repoRel).reverse()]) {
-    const type = await execGit(dir, ['cat-file', '-t', `HEAD:${at}`]).then((r) => r.stdout.trim(), () => null);
+    const type = await execGit(dir, ['cat-file', '-t', `HEAD:${at}`]).then(
+      (r) => r.stdout.trim(),
+      (err) => {
+        if (err instanceof SpaceOwnershipLostError) throw err;
+        return null;
+      },
+    );
     if (at !== repoRel && type !== 'blob') continue;
-    const { stdout } = await execGit(dir, ['log', '-1', '--diff-filter=AMT', '--format=%H%x00%an <%ae>', 'HEAD', '--', `:(icase,literal)${at}`]).catch(() => ({ stdout: '' }));
+    const { stdout } = await execGit(dir, ['log', '-1', '--diff-filter=AMT', '--format=%H%x00%an <%ae>', 'HEAD', '--', `:(icase,literal)${at}`]).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return { stdout: '' };
+    });
     const [commit, author] = stdout.trim().split('\0');
     if (!commit) continue;
     const incoming = type === 'blob' ? (await execGit(dir, ['rev-parse', `HEAD:${at}`])).stdout.trim() : undefined;
@@ -1691,7 +1711,6 @@ export async function pushedAt(dir: string, repoRel: string): Promise<{ incoming
  */
 export async function restoreHeld(dir: string, held: readonly string[], check?: () => void): Promise<string[]> {
   if (held.length === 0) return [];
-  const { mkdir, rename, rm } = await import('node:fs/promises');
   const heldRoot = await heldRootOf(dir);
   const tracked = await trackedOf(dir, held);
   const collisions: string[] = [];
@@ -1709,12 +1728,15 @@ export async function restoreHeld(dir: string, held: readonly string[], check?: 
       }
       await keepUnknownFile(dir, p);
       check?.();
-      await rm(path.join(dir, p), { force: true });
+      await spaceFs.rm(path.join(dir, p), { force: true, recursive: false });
       check?.();
-      await mkdir(path.dirname(path.join(dir, p)), { recursive: true });
+      assertClusterSpaceLease(dir);
+      await spaceFs.mkdir(path.dirname(path.join(dir, p)), { recursive: true });
       check?.();
-      await rename(path.join(heldRoot, p), path.join(dir, p));
+      await spaceFs.rename(path.join(heldRoot, p), path.join(dir, p));
     } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      check?.();
       const { STUCK_CODES } = await import('./gitRestricted.js');
       if (STUCK_CODES.has((err as NodeJS.ErrnoException).code ?? '')) await quarantineFile(dir, path.join(heldRoot, p), p);
       else failure ??= err;
@@ -1748,6 +1770,7 @@ export async function recoverHeld(dir: string, check?: () => void): Promise<{ re
 
 /** Whether anything may be set aside: cheap, for every scan. */
 export async function hasHeldFiles(dir: string): Promise<boolean> {
+  assertClusterSpaceLease(dir);
   const git = await lstat(path.join(dir, '.git')).catch(() => null);
   if (!git) return false;
   if (git.isDirectory() && !(await lstat(path.join(dir, '.git', 'folio-held')).catch(() => null))) return false;
@@ -1776,7 +1799,10 @@ async function gitHasBytes(dir: string, repoRel: string): Promise<boolean> {
   const { stdout } = await execGit(dir, ['hash-object', `--path=${repoRel}`, '--', repoRel]);
   return execGit(dir, ['cat-file', '-e', stdout.trim()], { GIT_NO_LAZY_FETCH: '1' }).then(
     () => true,
-    () => false,
+    (err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return false;
+    },
   );
 }
 
@@ -1808,8 +1834,18 @@ export async function quarantineFile(dir: string, file: string, repoRel: string,
   const { stdout } = await execGit(dir, ['rev-parse', '--git-path', 'folio-quarantine']);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const target = path.join(path.resolve(dir, stdout.trim()), `${stamp}-${randomUUID().slice(0, 8)}`, repoRel);
+  assertClusterSpaceLease(dir);
   await mkdir(path.dirname(target), { recursive: true });
-  await rename(file, target);
+  const heldRoot = await heldRootOf(dir);
+  const relFromHeld = path.relative(heldRoot, path.resolve(file));
+  const isFromHeld = relFromHeld !== '' && !relFromHeld.startsWith('..') && !path.isAbsolute(relFromHeld);
+  if (isFromHeld) {
+    // Internal .git -> .git move: check lease right before rename, and stay usable when working-tree renameRepoPath fails.
+    assertClusterSpaceLease(dir);
+    await rename(file, target);
+  } else {
+    await spaceFs.rename(file, target, { allowGitStaging: true });
+  }
   const kept = path.relative(dir, target).split(path.sep).join('/');
   const { recordAudit } = await import('./audit.js');
   const space = path.basename(path.resolve(dir));

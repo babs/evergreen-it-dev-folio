@@ -18,6 +18,7 @@ import { badRequest, forbidden, notFound, tooManyRequests } from '../errors.js';
 import * as storage from '../storage.js';
 import { isAgentPath } from '../agentPath.js';
 import * as session from '../auth/session.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import * as shares from '../shares.js';
 import * as gitSync from '../gitSync.js';
 import * as proposals from '../proposals.js';
@@ -27,7 +28,7 @@ import { checkAnonymousSubmitRateLimit } from './rateLimit.js';
 
 /** "Create a form" on an existing table page (spec: fields derived from its columns). Editor+ — this writes a new file next to the table. */
 export function registerFormRoutes(app: FastifyInstance): void {
-  app.post('/api/pages/:id/create-form', async (request, reply) => {
+  app.post('/api/pages/:id/create-form', clusterRoute({ kind: 'page', param: 'id' }, 'member'), async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'editor');
     session.requireWriteScope(request);
@@ -50,7 +51,7 @@ export function registerFormRoutes(app: FastifyInstance): void {
    * fallback and self-heal actually live — fixes both: a stale path now
    * resolves anyway, and a genuine failure reports why.
    */
-  app.get('/api/forms/:id/table', async (request) => {
+  app.get('/api/forms/:id/table', clusterRoute({ kind: 'form', param: 'id' }, 'member'), async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'editor');
     if (entry.kind !== 'form') throw badRequest('page is not a form');
@@ -62,7 +63,7 @@ export function registerFormRoutes(app: FastifyInstance): void {
 }
 
 export function registerPublicFormRoutes(app: FastifyInstance): void {
-  app.post('/api/forms/:id/submit', async (request, reply) => {
+  app.post('/api/forms/:id/submit', clusterRoute({ kind: 'form', param: 'id' }, 'capability'), async (request, reply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(submitFormBodySchema, request.body);
     const entry = await storage.getEntry(id);
@@ -110,7 +111,7 @@ export function registerPublicFormRoutes(app: FastifyInstance): void {
       if (!share || share.pageId !== id) throw notFound('form');
       const form = await storage.readFreshFormDoc(id);
       if (!form.public) throw forbidden('this form does not accept anonymous submissions');
-      const limit = checkAnonymousSubmitRateLimit(body.shareToken, request.ip);
+      const limit = await checkAnonymousSubmitRateLimit(body.shareToken, request.ip);
       if (limit.limited) {
         reply.header('Retry-After', String(limit.retryAfterSeconds ?? 60));
         throw tooManyRequests('too many submissions from this link — try again in a minute');

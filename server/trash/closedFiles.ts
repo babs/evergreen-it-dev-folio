@@ -5,9 +5,10 @@
  * or the destination of an unfinished restore); links are resolved from where each page was written. Restoring or
  * purging the item removes its row, and with it what is derived here.
  */
-import fs from 'node:fs/promises';
 import path from 'node:path';
+import * as spaceFs from '../cluster/spaceFs.js';
 import { query } from '../db/pool.js';
+import { pageSaving } from '../errors.js';
 import * as pageAccess from '../pageAccess.js';
 import * as storage from '../storage.js';
 import type { TrashAccessEntry } from '../storage.js';
@@ -23,44 +24,96 @@ const SOURCE_MAX_BYTES = 4 * 1024 * 1024;
 const cache = new Map<string, { key: string; refs: Set<string> }>();
 const CACHE_MAX = 5000;
 
-const present = (abs: string): Promise<boolean> => fs.lstat(abs).then(() => true, () => false);
+function isMissingFsCode(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR';
+}
+
+const present = (abs: string, kind: 'any' | 'dir' | 'file' = 'any'): Promise<boolean> =>
+  spaceFs.lstat(abs).then(
+    (st) => (kind === 'dir' ? st.isDirectory() : kind === 'file' ? st.isFile() : true),
+    (err) => {
+      if (isMissingFsCode(err)) return false;
+      throw err;
+    },
+  );
+
+interface LocatedPath {
+  abs: string;
+  /** The root observed present on disk during `locate`, if any (used to detect a concurrent move before `lstat`/`readdir`). */
+  presentRoot?: string;
+}
 
 /** Where the file that was at `rel` (content-relative) before the deletion of `row` is now. */
-async function locate(row: TrashRow): Promise<(rel: string) => string | undefined> {
+async function locate(row: TrashRow): Promise<(rel: string) => LocatedPath | undefined> {
   const root = storage.getSpaceDir(row.space_slug);
   const stem = row.kind === 'folder' ? undefined : storage.relPathStem(row.orig_path, row.kind as storage.PageIndexEntry['kind']);
   const trashed = path.join(getTrashRoot(), row.trash_path);
   const marker = row.restoring;
+  const mainKind = row.kind === 'folder' ? 'dir' : 'file';
   // In the trash, else where an unfinished restore put it, else still in place (the row is written before the move).
-  const main = (await present(trashed)) ? trashed : marker ? path.join(storage.REPOS_DIR, marker.item) : path.join(root, row.orig_path);
+  const trashedPresent = await present(trashed, mainKind);
+  const main = trashedPresent ? trashed : marker ? path.join(storage.REPOS_DIR, marker.item) : path.join(root, row.orig_path);
+  const mainPresentRoot = trashedPresent || (await present(main, mainKind)) ? main : undefined;
   let children: string | undefined;
+  let childrenPresentRoot: string | undefined;
   if (stem !== undefined) {
     const inTrash = path.join(path.dirname(trashed), path.posix.basename(stem));
-    children = (await present(inTrash)) ? inTrash : marker?.childDir ? path.join(storage.REPOS_DIR, marker.childDir.to) : path.join(root, stem);
+    const inTrashPresent = await present(inTrash, 'dir');
+    children = inTrashPresent ? inTrash : marker?.childDir ? path.join(storage.REPOS_DIR, marker.childDir.to) : path.join(root, stem);
+    if (inTrashPresent || (await present(children, 'dir'))) childrenPresentRoot = children;
   }
   return (rel) => {
-    if (rel === row.orig_path) return main;
-    if (row.kind === 'folder' && rel.startsWith(`${row.orig_path}/`)) return path.join(main, rel.slice(row.orig_path.length + 1));
-    if (stem !== undefined && (rel === stem || rel.startsWith(`${stem}/`))) return path.join(children!, rel.slice(stem.length + 1));
+    if (rel === row.orig_path) return { abs: main, presentRoot: mainPresentRoot };
+    if (row.kind === 'folder' && rel.startsWith(`${row.orig_path}/`)) return { abs: path.join(main, rel.slice(row.orig_path.length + 1)), presentRoot: mainPresentRoot };
+    if (stem !== undefined && (rel === stem || rel.startsWith(`${stem}/`))) return { abs: path.join(children!, rel.slice(stem.length + 1)), presentRoot: childrenPresentRoot };
     return undefined;
   };
 }
 
-async function walk(abs: string, rel: string, out: Set<string>): Promise<void> {
-  for (const entry of await fs.readdir(abs, { withFileTypes: true }).catch(() => [])) {
+async function walk(abs: string, rel: string, out: Set<string>, walked: Set<string>, presentRoot?: string, seenDir = false): Promise<void> {
+  let entries;
+  try {
+    entries = await spaceFs.readdir(abs, { withFileTypes: true });
+  } catch (err) {
+    if (!isMissingFsCode(err)) throw err;
+    if (seenDir || abs === presentRoot || (presentRoot && !(await present(presentRoot, 'dir')))) throw pageSaving();
+    return;
+  }
+  for (const entry of entries) {
     const name = `${rel}${entry.name}`;
-    if (entry.isDirectory()) await walk(path.join(abs, entry.name), `${name}/`, out);
-    else if (entry.isFile() && SOURCE_RE.test(name)) out.add(name);
+    if (entry.isDirectory()) await walk(path.join(abs, entry.name), `${name}/`, out, walked, presentRoot, true);
+    else if (entry.isFile() && SOURCE_RE.test(name)) {
+      out.add(name);
+      walked.add(name);
+    }
   }
 }
 
-async function referencesOf(abs: string, rel: string, space: string): Promise<Set<string>> {
-  const stat = await fs.lstat(abs).catch(() => null);
-  if (!stat?.isFile() || stat.size > SOURCE_MAX_BYTES) return new Set();
+async function referencesOf(located: LocatedPath, rel: string, space: string, seenByWalk: boolean): Promise<Set<string>> {
+  const { abs, presentRoot } = located;
+  let stat;
+  try {
+    stat = await spaceFs.lstat(abs);
+  } catch (err) {
+    if (!isMissingFsCode(err)) throw err;
+    // Source was observed on disk during locate/walk and disappeared before lstat (e.g. concurrent restore): fail closed.
+    if (seenByWalk || abs === presentRoot || (presentRoot && !(await present(presentRoot, 'dir')))) throw pageSaving();
+    return new Set();
+  }
+  if (!stat.isFile() || stat.size > SOURCE_MAX_BYTES) return new Set();
   const key = `${rel}\0${stat.mtimeMs}\0${stat.size}`;
   const cached = cache.get(abs);
   if (cached?.key === key) return cached.refs;
-  const refs = await sourceReferences(await fs.readFile(abs, 'utf8'), rel, space);
+  let text: string;
+  try {
+    text = await spaceFs.readTextFile(abs);
+  } catch (err) {
+    // File existed at lstat and moved mid-read (e.g. concurrent restore): fail closed instead of dropping its references.
+    if (isMissingFsCode(err)) throw pageSaving();
+    throw err;
+  }
+  const refs = await sourceReferences(text, rel, space);
   cache.set(abs, { key, refs });
   if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
   return refs;
@@ -79,18 +132,19 @@ export async function trashedRefs(space: string): Promise<Map<string, TrashAcces
     const whereIs = await locate(row);
     // Every restricted page, and every page in its folder (they are under its rules).
     const pages = new Set<string>();
+    const walked = new Set<string>();
     for (const entry of entries) {
       pages.add(entry.relPath);
       for (const prefix of storage.orphanPrefixes(entry.relPath)) {
-        const abs = whereIs(prefix.replace(/\/$/, ''));
-        if (abs) await walk(abs, prefix, pages);
+        const located = whereIs(prefix.replace(/\/$/, ''));
+        if (located) await walk(located.abs, prefix, pages, walked, located.presentRoot);
       }
     }
     for (const page of pages) {
-      const abs = SOURCE_RE.test(page) ? whereIs(page) : undefined;
-      if (!abs) continue;
+      const located = SOURCE_RE.test(page) ? whereIs(page) : undefined;
+      if (!located) continue;
       const rules = entries.filter((entry) => entry.relPath === page || storage.orphanPrefixes(entry.relPath).some((prefix) => page.startsWith(prefix)));
-      for (const file of await referencesOf(abs, page, space)) out.set(file, [...(out.get(file) ?? []), rules]);
+      for (const file of await referencesOf(located, page, space, walked.has(page))) out.set(file, [...(out.get(file) ?? []), rules]);
     }
   }
   return out;

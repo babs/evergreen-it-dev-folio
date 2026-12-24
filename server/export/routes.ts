@@ -9,11 +9,12 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { badRequest, notFound } from '../errors.js';
 import { publicUrlOrOrigin, requestOrigin } from '../publicUrl.js';
 import * as session from '../auth/session.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { publicMayReadFile, sessionMayReadFile } from '../fileAccess.js';
 import * as storage from '../storage.js';
 import type { PageIndexEntry } from '../storage.js';
 import { getPublicSpace, isPublicPage, publicReadablePageIds } from '../publicSites.js';
-import { rateLimited, retryAfterSeconds } from '../rateLimit.js';
+import { checkClusterRateLimit } from '../rateLimit.js';
 import { officeFormat } from '../../shared/contracts.js';
 import { artifactStem } from '../artifact/manifest.js';
 import { queryString } from '../validate.js';
@@ -138,8 +139,9 @@ async function buildExport(
 const AUTHENTICATED_CHILDREN: ChildrenPolicy = { allowed: true, fallback: false };
 
 export function registerExportRoutes(app: FastifyInstance): void {
+  const pageRoute = clusterRoute({ kind: 'page', param: 'id' }, 'member');
   // --- Stage 1: markdown -----------------------------------------------------
-  app.get('/api/pages/:id/export.md', async (request, reply) => {
+  app.get('/api/pages/:id/export.md', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     // A session-authenticated export may always ask for the subtree — the
@@ -156,7 +158,7 @@ export function registerExportRoutes(app: FastifyInstance): void {
   });
 
   // --- Stage 2: PDF ----------------------------------------------------------
-  app.get('/api/pages/:id/export.pdf', async (request, reply) => {
+  app.get('/api/pages/:id/export.pdf', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (!(await isChromiumAvailable())) {
@@ -178,7 +180,7 @@ export function registerExportRoutes(app: FastifyInstance): void {
   });
 
   // --- Stage 3: DOCX ---------------------------------------------------------
-  app.get('/api/pages/:id/export.docx', async (request, reply) => {
+  app.get('/api/pages/:id/export.docx', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const { assembled } = await buildExport(request, entry, AUTHENTICATED_CHILDREN);
@@ -196,7 +198,7 @@ export function registerExportRoutes(app: FastifyInstance): void {
   // --- Stage 4: YAML (owner follow-up — a first-class format alongside
   // MD/PDF/DOCX; see yaml.ts's module doc for the per-kind shapes and the
   // includeChildren scoping decision) ------------------------------------
-  app.get('/api/pages/:id/export.yaml', async (request, reply) => {
+  app.get('/api/pages/:id/export.yaml', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const includeChildren = boolParam(request, 'children', AUTHENTICATED_CHILDREN.fallback) && AUTHENTICATED_CHILDREN.allowed;
@@ -224,14 +226,14 @@ export function registerExportRoutes(app: FastifyInstance): void {
    * renderer a URL it can fetch. `?ticket=1` is that second case: it mints
    * the short-lived, single-use ticket instead of returning the HTML inline.
    */
-  app.get('/api/pages/:id/print', async (request, reply) => {
+  app.get('/api/pages/:id/print', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const { assembled } = await buildExport(request, entry, AUTHENTICATED_CHILDREN);
     const html = await buildPrintHtml({ markdown: assembled.markdown, entry, baseUrl: requestBaseUrl(request), mayReadFile: sessionMayReadFile(request, entry.space) });
 
     if (boolParam(request, 'ticket', false)) {
-      const ticket = issuePrintTicket(html);
+      const ticket = await issuePrintTicket(html);
       return { url: `${requestBaseUrl(request)}/api/export/print/${ticket}`, expiresInSeconds: PRINT_TICKET_TTL_MS / 1000 };
     }
 
@@ -249,13 +251,13 @@ export function registerExportRoutes(app: FastifyInstance): void {
    * admin without a membership administers ACCESS, never writes content. GET
    * returns the raw stored templates (sanitization is css.ts's render-time job).
    */
-  app.get('/api/spaces/:space/export-settings', async (request) => {
+  app.get('/api/spaces/:space/export-settings', clusterRoute({ kind: 'param', name: 'space' }, 'member'), async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'admin');
     return readSpaceExportSettings(space);
   });
 
-  app.put('/api/spaces/:space/export-settings', async (request) => {
+  app.put('/api/spaces/:space/export-settings', clusterRoute({ kind: 'param', name: 'space' }, 'member', true), async (request) => {
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'admin');
@@ -284,7 +286,7 @@ export function registerPublicExportRoutes(app: FastifyInstance): void {
    * A revoked token breaks it instantly — resolveShareScope returns undefined
    * for revoked and unknown alike, and both 404 the same way.
    */
-  app.get('/share/:token.md', async (request, reply) => {
+  app.get('/share/:token.md', clusterRoute({ kind: 'share', param: 'token' }, 'capability'), async (request, reply) => {
     const { token } = request.params as { token: string };
     const scope = await resolveShareScope(token);
     if (!scope) throw notFound('share link');
@@ -315,9 +317,9 @@ export function registerPublicExportRoutes(app: FastifyInstance): void {
    * good for one fetch inside 60 seconds, and it is minted only by an
    * already-authorized export.
    */
-  app.get('/api/export/print/:ticket', async (request, reply) => {
+  app.get('/api/export/print/:ticket', clusterRoute({ kind: 'none' }, 'none'), async (request, reply) => {
     const { ticket } = request.params as { ticket: string };
-    const html = consumePrintTicket(ticket);
+    const html = await consumePrintTicket(ticket);
     if (!html) throw notFound('print ticket');
     reply.headers(printHeaders(requestBaseUrl(request)));
     reply.header('Cache-Control', 'no-store');
@@ -352,16 +354,18 @@ export function registerPublicSiteExportRoutes(app: FastifyInstance): void {
   }
 
   /** True (after sending the 429) when this IP already used up its heavy exports for the minute. */
-  function exportThrottled(request: FastifyRequest, reply: FastifyReply): boolean {
-    if (!rateLimited('public-export', request.ip, publicExportsPerMinute(), 60_000)) return false;
+  async function exportThrottled(request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
+    const limit = await checkClusterRateLimit('public-export', request.ip, publicExportsPerMinute(), 60_000);
+    if (!limit.limited) return false;
     void reply
       .status(429)
-      .header('Retry-After', String(retryAfterSeconds('public-export', request.ip, 60_000)))
+      .header('Retry-After', String(limit.retryAfterSeconds))
       .send({ error: 'too many exports, try again in a minute' });
     return true;
   }
 
-  app.get('/api/public/spaces/:slug/pages/:id/export.md', async (request, reply) => {
+  const publicSpaceRoute = clusterRoute({ kind: 'param', name: 'slug' }, 'public');
+  app.get('/api/public/spaces/:slug/pages/:id/export.md', publicSpaceRoute, async (request, reply) => {
     const { entry, allowed } = await resolvePublicExport(request);
     const { assembled } = await buildExport(request, entry, AUTHENTICATED_CHILDREN, undefined, true, allowed);
     reply.header('Content-Type', 'text/markdown; charset=utf-8');
@@ -370,10 +374,10 @@ export function registerPublicSiteExportRoutes(app: FastifyInstance): void {
     return reply.send(assembled.markdown);
   });
 
-  app.get('/api/public/spaces/:slug/pages/:id/export.pdf', async (request, reply) => {
+  app.get('/api/public/spaces/:slug/pages/:id/export.pdf', publicSpaceRoute, async (request, reply) => {
     const { entry, allowed } = await resolvePublicExport(request);
     if (!(await isChromiumAvailable())) throw badRequest('PDF export is unavailable: no chromium executable found (set CHROMIUM_PATH)');
-    if (exportThrottled(request, reply)) return reply;
+    if (await exportThrottled(request, reply)) return reply;
     const { assembled } = await buildExport(request, entry, AUTHENTICATED_CHILDREN, undefined, false, allowed);
     const pdf = await renderPdf({
       markdown: assembled.markdown,
@@ -388,9 +392,9 @@ export function registerPublicSiteExportRoutes(app: FastifyInstance): void {
     return reply.send(pdf);
   });
 
-  app.get('/api/public/spaces/:slug/pages/:id/export.docx', async (request, reply) => {
+  app.get('/api/public/spaces/:slug/pages/:id/export.docx', publicSpaceRoute, async (request, reply) => {
     const { entry, allowed } = await resolvePublicExport(request);
-    if (exportThrottled(request, reply)) return reply;
+    if (await exportThrottled(request, reply)) return reply;
     const { assembled } = await buildExport(request, entry, AUTHENTICATED_CHILDREN, undefined, true, allowed);
     const { renderDocx } = await import('./docx.js');
     const docx = await renderDocx({ markdown: assembled.markdown, entry, baseUrl: requestBaseUrl(request), mayReadFile: (file) => publicMayReadFile(entry.space, file) });

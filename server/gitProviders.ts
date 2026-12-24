@@ -9,7 +9,9 @@
  * route can answer with a localized message instead of an empty list.
  */
 import type { GitProviderRepo, GitProviderRepos } from '../shared/contracts.js';
+import { isClusterMode } from './cluster/index.js';
 import { HttpError } from './errors.js';
+import { createSsrfGuardedFetch } from './net/ssrfGuard.js';
 import { serverText, type ServerTextKey } from './serverText.js';
 import type { Provider } from './userGitCredentials.js';
 
@@ -175,9 +177,15 @@ function classifyFailure(res: Response, host: string): GitProviderError {
 async function fetchPage(url: string, headers: Record<string, string>, host: string): Promise<{ data: unknown[]; next: string | null }> {
   let res: Response;
   try {
-    res = await fetch(url, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    const guardedFetch = createSsrfGuardedFetch({
+      allowlist: true,
+      allowPrivate: !isClusterMode(),
+      redirect: 'follow',
+      socketTimeoutMs: REQUEST_TIMEOUT_MS,
+    });
+    res = await guardedFetch(url, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch {
-    // Network error or timeout. `headers` carries the token, so nothing from the thrown error or the request is echoed.
+    // Network error, SSRF refusal, or timeout. `headers` carries the token, so nothing from the thrown error or the request is echoed.
     throw new GitProviderError('git_provider_unreachable', host);
   }
   if (!res.ok) throw classifyFailure(res, host);

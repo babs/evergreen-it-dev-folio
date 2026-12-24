@@ -9,7 +9,7 @@
  *  - no git process visible here works in this repository (a person in a console, a commit waiting in an editor).
  *    When that cannot be told, the lock stays;
  *  - no rebase, cherry-pick, revert or bisect is in progress (Folio starts none, so a person is working there);
- *  - in hot standby, this pod holds the lease.
+ *  - in cluster mode, this pod holds the lease (hot standby) or the space (active-active).
  * Anything left alone is logged.
  */
 import { execFile } from 'node:child_process';
@@ -193,7 +193,7 @@ const ageText = (ms: number): string => {
 
 const present = (p: string): Promise<boolean> => fs.lstat(p).then(() => true, () => false);
 
-const mayWrite = (): boolean => !cluster.isClusterMode() || cluster.getHeldLease() !== null;
+const mayWrite = (space: string): boolean => !cluster.isClusterMode() || cluster.getHeldLease(space) !== null;
 
 /**
  * Moves the abandoned lock files of one space aside, then finishes what the killed git left half done, without
@@ -203,7 +203,7 @@ const mayWrite = (): boolean => !cluster.isClusterMode() || cluster.getHeldLease
 export async function releaseStaleLocks(space: string, dir: string = path.join(REPOS_DIR, space)): Promise<string[]> {
   const moved: string[] = [];
   try {
-    if (!mayWrite()) return moved;
+    if (!mayWrite(space)) return moved;
     const dirs = await gitDirsOf(space, dir);
     if (!dirs) return moved;
     const gitDir = dirs.own;
@@ -241,12 +241,12 @@ export async function releaseStaleLocks(space: string, dir: string = path.join(R
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     for (const { lock, rel, age, mtime } of old) {
       // Re-read: another git may have replaced it since.
-      if (!mayWrite() || (await fs.lstat(lock).then((s) => s.mtimeMs, () => null)) !== mtime) continue;
+      if (!mayWrite(space) || (await fs.lstat(lock).then((s) => s.mtimeMs, () => null)) !== mtime) continue;
       if (!(await quarantineLock(gitDir, lock, stamp))) continue;
       moved.push(rel);
       warn(`removed abandoned lock ${rel}, ${ageText(age)} old (kept in folio-stale-locks)`);
     }
-    if (moved.length > 0 && mayWrite()) await settleInterrupted(space, dir, gitDir, warn);
+    if (moved.length > 0 && mayWrite(space)) await settleInterrupted(space, dir, gitDir, warn);
   } catch (err) {
     // eslint-disable-next-line no-console
     console.error(`[git-locks] ${space}: could not check or repair the repository:`, err);
@@ -270,7 +270,7 @@ async function settleInterrupted(space: string, dir: string, gitDir: string, war
   warn('committed an interrupted merge with its conflicts, to be resolved like any other');
 }
 
-/** Start-up pass over every space, before this process runs git in any of them. Hot standby does this at acquisition (cluster/recovery.ts). */
+/** Start-up pass over every space, before this process runs git in any of them. In cluster mode the acquisition does this (cluster/recovery.ts). */
 export async function releaseStaleLocksAtBoot(slugs: readonly string[]): Promise<void> {
   for (const slug of slugs) {
     await withGitSpaceLock(slug, async () => {

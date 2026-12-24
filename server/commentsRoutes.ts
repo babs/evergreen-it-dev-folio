@@ -27,6 +27,7 @@ import {
 import type { User } from '../shared/contracts.js';
 import { recordAudit } from './audit.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import * as comments from './comments.js';
 import { badRequest, forbidden, notFound, tooManyRequests } from './errors.js';
 import { rateLimited } from './rateLimit.js';
@@ -63,18 +64,19 @@ function requireCanComment(rights: comments.CommentRights, entry: PageIndexEntry
   if (!rights.canComment) throw forbidden('commenting requires a signed-in account');
 }
 
-function limitWrites(user: User): void {
-  if (rateLimited('comments', user.id, WRITES_PER_MINUTE, 60_000)) throw tooManyRequests('too many comments, wait a moment');
+async function limitWrites(user: User): Promise<void> {
+  if (await rateLimited('comments', user.id, WRITES_PER_MINUTE, 60_000)) throw tooManyRequests('too many comments, wait a moment');
 }
 
 export function registerCommentRoutes(app: FastifyInstance): void {
-  app.get('/api/pages/:id/comments', async (request): Promise<PageCommentsResponse> => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/pages/:id/comments', noneRoute, async (request): Promise<PageCommentsResponse> => {
     const { id } = request.params as { id: string };
     const { rights } = await pageAccess(request.authUser!, id, 'page');
     return { threads: await comments.listThreads(id), canModerate: rights.canModerate, canComment: rights.canComment };
   });
 
-  app.post('/api/pages/:id/comments', async (request, reply): Promise<CommentThread> => {
+  app.post('/api/pages/:id/comments', clusterRoute({ kind: 'page', param: 'id' }, 'member'), async (request, reply): Promise<CommentThread> => {
     const { id } = request.params as { id: string };
     const user = request.authUser!;
     const { entry, rights } = await pageAccess(user, id, 'page');
@@ -102,21 +104,21 @@ export function registerCommentRoutes(app: FastifyInstance): void {
       if (!comments.isValidAnchor(body.anchorFrom) || !comments.isValidAnchor(body.anchorTo)) throw badRequest('anchorFrom and anchorTo must be base64');
       input = { anchorFrom: body.anchorFrom, anchorTo: body.anchorTo, quotedText: body.quotedText, body: body.body };
     }
-    limitWrites(user);
+    await limitWrites(user);
     const thread = await comments.createThread(id, user.id, input);
     recordAudit(user.id, 'comment.created', id, { threadId: thread.id });
     reply.status(201);
     return thread;
   });
 
-  app.post('/api/comment-threads/:threadId/comments', async (request, reply) => {
+  app.post('/api/comment-threads/:threadId/comments', noneRoute, async (request, reply) => {
     const { threadId } = request.params as { threadId: string };
     const user = request.authUser!;
     const { entry, rights } = await threadAccess(user, threadId);
     session.requireWriteScope(request);
     requireCanComment(rights, entry);
     const body = parseBody(createCommentReplyBodySchema, request.body);
-    limitWrites(user);
+    await limitWrites(user);
     const created = await comments.addReply(threadId, user.id, body.body);
     if (!created) throw notFound('comment thread');
     recordAudit(user.id, 'comment.created', entry.id, { threadId, commentId: created.id });
@@ -124,7 +126,7 @@ export function registerCommentRoutes(app: FastifyInstance): void {
     return created;
   });
 
-  app.patch('/api/comments/:commentId', async (request) => {
+  app.patch('/api/comments/:commentId', noneRoute, async (request) => {
     const { commentId } = request.params as { commentId: string };
     const user = request.authUser!;
     const found = await comments.getComment(commentId);
@@ -139,7 +141,7 @@ export function registerCommentRoutes(app: FastifyInstance): void {
     return edited;
   });
 
-  app.delete('/api/comments/:commentId', async (request, reply) => {
+  app.delete('/api/comments/:commentId', noneRoute, async (request, reply) => {
     const { commentId } = request.params as { commentId: string };
     const user = request.authUser!;
     const found = await comments.getComment(commentId);
@@ -152,7 +154,7 @@ export function registerCommentRoutes(app: FastifyInstance): void {
     reply.status(204).send();
   });
 
-  app.patch('/api/comment-threads/:threadId', async (request): Promise<CommentThread> => {
+  app.patch('/api/comment-threads/:threadId', noneRoute, async (request): Promise<CommentThread> => {
     const { threadId } = request.params as { threadId: string };
     const user = request.authUser!;
     const { thread, entry, rights } = await threadAccess(user, threadId);

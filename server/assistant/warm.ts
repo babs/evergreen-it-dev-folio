@@ -15,24 +15,22 @@ import { resolveAssistantRoute } from './providerRouting.js';
 import { cursorRuntimeAvailable, warmCursorConversation, warmCursorModules } from './cursorRuntime.js';
 import * as assistantStore from './store.js';
 import type { AssistantConversationRow } from './store.js';
+import { __resetRateLimitBucketForTests, checkClusterRateLimit } from '../rateLimit.js';
 import { warmEnabled } from './warmSlots.js';
 
 /** The same user warming the same target again within this window is ignored. */
 const RATE_LIMIT_MS = 30_000;
-const recent = new Map<string, number>();
+const WARM_BUCKET = 'assistant-warm';
 
 /** True when this call should go ahead; false when the same user warmed the same target moments ago. */
-export function warmRateLimitAllows(userId: string, target: readonly (string | null)[], now = Date.now()): boolean {
-  if (recent.size > 500) for (const [key, at] of recent) if (now - at > RATE_LIMIT_MS) recent.delete(key);
+export async function warmRateLimitAllows(userId: string, target: readonly (string | null)[], now?: number): Promise<boolean> {
   const key = `${userId}|${target.map((part) => part ?? '').join('|')}`;
-  const last = recent.get(key);
-  if (last !== undefined && now - last < RATE_LIMIT_MS) return false;
-  recent.set(key, now);
-  return true;
+  const result = await checkClusterRateLimit(WARM_BUCKET, key, 1, RATE_LIMIT_MS, 1, now);
+  return !result.limited;
 }
 
 export function resetWarmRateLimit(): void {
-  recent.clear();
+  __resetRateLimitBucketForTests(WARM_BUCKET);
 }
 
 export interface WarmRequest {

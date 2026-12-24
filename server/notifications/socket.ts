@@ -13,8 +13,9 @@
 import type { Server as HttpServer } from 'node:http';
 import * as WS from 'ws';
 import * as session from '../auth/session.js';
-import { trackConnection } from '../liveConnections.js';
-import { acceptsTraffic, getHeldLease } from '../cluster/index.js';
+import { SESSION_ENDED_CLOSE_CODE, trackConnection } from '../liveConnections.js';
+import { acceptsTraffic, getHeldPodLease } from '../cluster/index.js';
+import { stripPublicInternalHeaders } from '../cluster/internalAuth.js';
 import type { NotificationSocketEvent } from '../../shared/contracts.js';
 
 /**
@@ -24,6 +25,10 @@ import type { NotificationSocketEvent } from '../../shared/contracts.js';
  * (server/assistant/routes.ts).
  */
 const PING_INTERVAL_MS = 25_000;
+const DEFAULT_EVENTS_RECHECK_INTERVAL_MS = 60_000;
+let eventsRecheckIntervalMs = DEFAULT_EVENTS_RECHECK_INTERVAL_MS;
+let eventsRecheckTimer: NodeJS.Timeout | undefined;
+let eventsRecheckInFlight: Promise<void> | null = null;
 
 /** user_id -> all of their open tabs. */
 const connectionsByUser = new Map<string, Set<WS.WebSocket>>();
@@ -38,6 +43,70 @@ const connectionsByUser = new Map<string, Set<WS.WebSocket>>();
  */
 const sessionTokenOf = new WeakMap<WS.WebSocket, string>();
 
+function ensureEventsRecheckTimer(): void {
+  if (eventsRecheckTimer || connectionsByUser.size === 0) return;
+  eventsRecheckTimer = setInterval(() => {
+    void runEventsRecheckNow();
+  }, eventsRecheckIntervalMs);
+  eventsRecheckTimer.unref?.();
+}
+
+function stopEventsRecheckTimerIfIdle(): void {
+  if (connectionsByUser.size === 0 && eventsRecheckTimer) {
+    clearInterval(eventsRecheckTimer);
+    eventsRecheckTimer = undefined;
+  }
+}
+
+/** Tests only: adjusts the periodic /events session re-check interval (default 60 s). */
+export function setEventsRecheckIntervalForTests(ms: number): void {
+  eventsRecheckIntervalMs = ms;
+  if (eventsRecheckTimer) {
+    clearInterval(eventsRecheckTimer);
+    eventsRecheckTimer = undefined;
+    ensureEventsRecheckTimer();
+  }
+}
+
+/**
+ * Re-verifies every open `/events` socket against PG:
+ * closes sockets whose session was revoked or whose user was disabled with `4401`.
+ */
+export async function runEventsRecheckNow(): Promise<void> {
+  if (eventsRecheckInFlight) return eventsRecheckInFlight;
+  const run = (async () => {
+    for (const [userId, set] of [...connectionsByUser.entries()]) {
+      for (const conn of [...set]) {
+        if (conn.readyState !== conn.OPEN) continue;
+        const token = sessionTokenOf.get(conn);
+        let valid = false;
+        try {
+          if (token) {
+            const user = await session.userForToken(token);
+            valid = Boolean(user && !user.disabled && user.id === userId);
+          }
+        } catch {
+          // Transient DB error: defer to next tick rather than dropping valid connections.
+          continue;
+        }
+        if (!valid) {
+          try {
+            conn.close(SESSION_ENDED_CLOSE_CODE, 'session ended');
+            setTimeout(() => conn.terminate(), 2_000).unref?.();
+          } catch {
+            conn.terminate();
+          }
+        }
+      }
+    }
+    stopEventsRecheckTimerIfIdle();
+  })().finally(() => {
+    if (eventsRecheckInFlight === run) eventsRecheckInFlight = null;
+  });
+  eventsRecheckInFlight = run;
+  return run;
+}
+
 function register(userId: string, token: string, conn: WS.WebSocket): void {
   sessionTokenOf.set(conn, token);
   // Closed when the session is revoked / the account deactivated (liveConnections.ts).
@@ -48,6 +117,7 @@ function register(userId: string, token: string, conn: WS.WebSocket): void {
     connectionsByUser.set(userId, set);
   }
   set.add(conn);
+  ensureEventsRecheckTimer();
 
   const ping = setInterval(() => {
     if (conn.readyState === conn.OPEN) conn.send(JSON.stringify({ type: 'ping' } satisfies NotificationSocketEvent));
@@ -63,6 +133,7 @@ function register(userId: string, token: string, conn: WS.WebSocket): void {
     // An empty Set would stay in the map forever — for an instance with a
     // thousand users that is a slow leak that never shows itself as a failure.
     if (current.size === 0) connectionsByUser.delete(userId);
+    stopEventsRecheckTimerIfIdle();
   };
 
   conn.on('close', teardown);
@@ -129,6 +200,10 @@ function rejectUpgrade(socket: { write: (chunk: string) => void; destroy: () => 
 
 /** Cluster drain or fence: every /events socket goes (1012: the client reconnects, to the new leader). `immediate`: no close handshake wait. */
 export function closeAll(immediate: boolean): void {
+  if (eventsRecheckTimer) {
+    clearInterval(eventsRecheckTimer);
+    eventsRecheckTimer = undefined;
+  }
   for (const set of [...connectionsByUser.values()]) {
     for (const conn of [...set]) {
       try {
@@ -150,13 +225,14 @@ export function attachToServer(httpServer: HttpServer): void {
       // An early return for paths that are not ours — otherwise this
       // listener would cut /collab connections, which the neighbor serves.
       if (url.pathname !== '/events') return;
+      stripPublicInternalHeaders(req.headers);
       // A standby, draining or fenced pod takes no socket (cluster mode).
       if (!acceptsTraffic()) {
         rejectUpgrade(socket, 503, 'Service Unavailable');
         return;
       }
 
-      const generation = getHeldLease()?.generation;
+      const generation = getHeldPodLease()?.generation;
       const token = session.upgradeSessionToken(req);
       const user = await session.userForToken(token);
       if (!user || user.disabled || !token) {
@@ -164,7 +240,7 @@ export function attachToServer(httpServer: HttpServer): void {
         return;
       }
 
-      if (!acceptsTraffic() || generation !== getHeldLease()?.generation) return rejectUpgrade(socket, 503, 'Service Unavailable');
+      if (!acceptsTraffic() || generation !== getHeldPodLease()?.generation) return rejectUpgrade(socket, 503, 'Service Unavailable');
       wss.handleUpgrade(req, socket, head, (conn) => {
         register(user.id, token, conn);
       });

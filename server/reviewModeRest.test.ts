@@ -334,7 +334,7 @@ describe('review mode covers token writes over REST', () => {
     const realQueryOne = pool.queryOne;
     let failed = false;
     const flaky = vi.spyOn(pool, 'queryOne').mockImplementation(async (text, params) => {
-      if (!failed && params?.[0] === victim && text.includes('FROM pages_index WHERE id')) {
+      if (!failed && params?.[0] === victim && text.includes('FROM pages_index') && text.includes('id = $1')) {
         failed = true;
         throw new Error('connection reset');
       }

@@ -1,9 +1,10 @@
-import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { Table } from 'mdast';
 import { Resvg } from '@resvg/resvg-js';
+import { clusterRoute } from './cluster/routeConfig.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import { probeImage } from './export/imageSize.js';
 import { resolveShareScope } from './export/shareScope.js';
 import { sanitizeSvgForEmbedding } from './export/headerFooterImages.js';
@@ -11,7 +12,6 @@ import { getPublicSpace, isPublicPage } from './publicSites.js';
 import { previewBlocks, previewTableRows, previewText } from './linkPreviewMarkdown.js';
 import { escapeHtmlAttr } from './shareMeta.js';
 import { getEntry, type PageIndexEntry } from './storage.js';
-import { assertInsideOwnRepo } from './repoBoundary.js';
 
 const PREVIEW_ROUTE = '/api/link-preview/image.png';
 const RENDERER_VERSION = '3';
@@ -32,18 +32,58 @@ const fontSources = [
 ];
 // Loaded only for a drawing with Korean, Chinese or Japanese text.
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const cjkFontSource = [
+const cjkFontSources = [
   { family: 'Noto Sans CJK JP', files: ['/usr/share/fonts/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/noto/NotoSansCJK-Bold.ttc'] },
   { family: 'Noto Sans CJK JP', files: ['/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc'] },
   { family: 'Apple SD Gothic Neo', files: ['/System/Library/Fonts/AppleSDGothicNeo.ttc'] },
-].find(({ files }) => files.every((file) => existsSync(file)));
-const fontSource = fontSources.find(({ dir, files }) => files.every((file) => existsSync(path.join(dir, file))));
-const previewFonts = fontSource && {
-  loadSystemFonts: false,
-  fontFiles: fontSource.files.map((file) => path.join(fontSource.dir, file)),
-  defaultFontFamily: fontSource.family,
-  sansSerifFamily: fontSource.family,
-};
+];
+
+interface PreviewFontConfig {
+  loadSystemFonts: false;
+  fontFiles: string[];
+  defaultFontFamily: string;
+  sansSerifFamily: string;
+}
+
+interface ResolvedFonts {
+  previewFonts?: PreviewFontConfig;
+  cjkFontSource?: { family: string; files: string[] };
+}
+
+async function fontFileExists(file: string): Promise<boolean> {
+  return spaceFs.access(file).then(
+    () => true,
+    () => false,
+  );
+}
+
+let resolvedFontsPromise: Promise<ResolvedFonts> | undefined;
+function getResolvedFonts(): Promise<ResolvedFonts> {
+  resolvedFontsPromise ??= (async () => {
+    let cjkFontSource: { family: string; files: string[] } | undefined;
+    for (const candidate of cjkFontSources) {
+      if ((await Promise.all(candidate.files.map(fontFileExists))).every(Boolean)) {
+        cjkFontSource = candidate;
+        break;
+      }
+    }
+    let fontSource: (typeof fontSources)[number] | undefined;
+    for (const candidate of fontSources) {
+      if ((await Promise.all(candidate.files.map((file) => fontFileExists(path.join(candidate.dir, file))))).every(Boolean)) {
+        fontSource = candidate;
+        break;
+      }
+    }
+    const previewFonts: PreviewFontConfig | undefined = fontSource && {
+      loadSystemFonts: false,
+      fontFiles: fontSource.files.map((file) => path.join(fontSource.dir, file)),
+      defaultFontFamily: fontSource.family,
+      sansSerifFamily: fontSource.family,
+    };
+    return { previewFonts, cjkFontSource };
+  })();
+  return resolvedFontsPromise;
+}
 
 export function generatedPreviewUrl(origin: string, entry: PageIndexEntry, share?: string): string | undefined {
   if (entry.kind !== 'doc' && entry.kind !== 'board') return undefined;
@@ -88,12 +128,20 @@ function wrap(value: string, width: number, fontSize: number, maxLines: number):
 
 // For a missing glyph, resvg may take a face of another weight, and a fallback face that has every glyph of
 // the line replaces the whole line. A line with CJK text is therefore set in the CJK font.
-function svgText(value: string, x: number, y: number, size: number, fill: string, weight = 'normal'): string {
-  const family = cjkFontSource && CJK.test(value) ? ` font-family="${cjkFontSource.family}"` : '';
+function svgText(
+  value: string,
+  x: number,
+  y: number,
+  size: number,
+  fill: string,
+  weight = 'normal',
+  cjkFontFamily?: string,
+): string {
+  const family = cjkFontFamily && CJK.test(value) ? ` font-family="${cjkFontFamily}"` : '';
   return `<text x="${x}" y="${y}" font-size="${size}" font-weight="${weight}" fill="${fill}"${family}>${escapeHtmlAttr(value)}</text>`;
 }
 
-function tableDrawing(table: Table, top: number): { svg: string; height: number } {
+function tableDrawing(table: Table, top: number, cjkFontFamily?: string): { svg: string; height: number } {
   const rows = previewTableRows(table);
   if (!rows.length) return { svg: '', height: 0 };
   const hasHeader = rows.length === table.children.length;
@@ -118,7 +166,7 @@ function tableDrawing(table: Table, top: number): { svg: string; height: number 
       if (col) parts.push(`<path d="M${left} ${y}v${height}" stroke="#dedbef"/>`);
       for (const [line, text] of lines.entries()) {
         const bold = header || (!hasHeader && columns === 2 && col === 0);
-        parts.push(svgText(text, left + 10, y + 23 + line * 22, 18, '#292541', bold ? 'bold' : 'normal'));
+        parts.push(svgText(text, left + 10, y + 23 + line * 22, 18, '#292541', bold ? 'bold' : 'normal', cjkFontFamily));
       }
       left += columnWidths[col];
     }
@@ -129,21 +177,21 @@ function tableDrawing(table: Table, top: number): { svg: string; height: number 
   if (!visibleRows) return { svg: '', height: 0 };
   parts.push(`<rect x="${CONTENT_X}" y="${top}" width="${CONTENT_WIDTH}" height="${y - top}" rx="5" fill="none" stroke="#dedbef"/>`);
   if (visibleRows < rows.length || hiddenColumns) {
-    parts.push(svgText('…', CONTENT_X + 4, y + 18, 20, '#625b86'));
+    parts.push(svgText('…', CONTENT_X + 4, y + 18, 20, '#625b86', 'normal', cjkFontFamily));
     y += 22;
   }
   return { svg: parts.join(''), height: y - top };
 }
 
-function docDrawing(entry: PageIndexEntry): string {
+function docDrawing(entry: PageIndexEntry, cjkFontFamily?: string): string {
   const title = entry.title.trim() || 'Folio';
   const titleLines = wrap(title, CONTENT_WIDTH, 36, 2);
-  const parts = titleLines.map((line, index) => svgText(line, CONTENT_X, 101 + index * 43, 36, '#241f38', 'bold'));
+  const parts = titleLines.map((line, index) => svgText(line, CONTENT_X, 101 + index * 43, 36, '#241f38', 'bold', cjkFontFamily));
   let y = 76 + titleLines.length * 43;
   for (const block of previewBlocks(entry.body ?? '', title)) {
     if (y >= CONTENT_BOTTOM - 25) break;
     if (block.type === 'table') {
-      const table = tableDrawing(block, y + 6);
+      const table = tableDrawing(block, y + 6, cjkFontFamily);
       if (!table.height) break;
       parts.push(table.svg);
       y += table.height + 12;
@@ -158,7 +206,7 @@ function docDrawing(entry: PageIndexEntry): string {
       const size = heading ? 25 : 22;
       const lines = wrap(item, CONTENT_WIDTH, size, maxLines);
       for (const line of lines) {
-        parts.push(svgText(line, CONTENT_X, y + size, size, heading ? '#292541' : '#514c64', heading ? 'bold' : 'normal'));
+        parts.push(svgText(line, CONTENT_X, y + size, size, heading ? '#292541' : '#514c64', heading ? 'bold' : 'normal', cjkFontFamily));
         y += lineHeight;
       }
       if (lines.length) y += 8;
@@ -168,14 +216,12 @@ function docDrawing(entry: PageIndexEntry): string {
 }
 
 async function boardDrawing(entry: PageIndexEntry): Promise<string | undefined> {
-  await assertInsideOwnRepo(entry.absPath);
-  const file = await fs.open(entry.absPath, 'r');
+  const { fh, stat } = await spaceFs.openRead(entry.absPath);
   try {
-    const stat = await file.stat();
     if (!stat.isFile() || stat.size > BOARD_SOURCE_LIMIT) return undefined;
-    const buf = Buffer.alloc(stat.size);
-    const { bytesRead } = await file.read(buf, 0, stat.size, 0);
-    const drawing = sanitizeSvgForEmbedding(buf.subarray(0, bytesRead).toString('utf8'))
+    const buf = await fh.readFile();
+    if (buf.length > BOARD_SOURCE_LIMIT) return undefined;
+    const drawing = sanitizeSvgForEmbedding(buf.toString('utf8'))
       .replace(/<metadata\b[^>]*>[\s\S]*?<\/metadata\s*>/gi, '')
       .replace(/<image\b[^>]*(?:\/>|>[\s\S]*?<\/image\s*>)/gi, '');
     const root = /<svg\b([^>]*)>([\s\S]*)<\/svg\s*>/i.exec(drawing);
@@ -186,18 +232,27 @@ async function boardDrawing(entry: PageIndexEntry): Promise<string | undefined> 
     // Excalidraw stores the drawing's bounds in its viewBox. Fit that rectangle into a fixed card with a margin.
     return `<rect x="105" y="22" width="510" height="361" rx="18" fill="#fff"/><svg x="${CONTENT_X}" y="42" width="${CONTENT_WIDTH}" height="321" viewBox="${bounds.join(' ')}" preserveAspectRatio="xMidYMid meet">${root[2]}</svg>`;
   } finally {
-    await file.close();
+    await fh.close().catch(() => {});
   }
 }
 
-async function pageDrawing(entry: PageIndexEntry): Promise<string> {
-  const board = entry.kind === 'board' ? await boardDrawing(entry).catch(() => undefined) : undefined;
-  return board ?? docDrawing(entry);
+async function pageDrawing(entry: PageIndexEntry, cjkFontFamily?: string): Promise<string> {
+  const board =
+    entry.kind === 'board'
+      ? await boardDrawing(entry).catch((err) => {
+          if (err instanceof SpaceOwnershipLostError) throw err;
+          return undefined;
+        })
+      : undefined;
+  return board ?? docDrawing(entry, cjkFontFamily);
 }
 
-function rasterize(drawing: string, width = 720, height = 405, viewBox = '0 0 720 405'): Resvg {
+function rasterize(drawing: string, fonts: ResolvedFonts, width = 720, height = 405, viewBox = '0 0 720 405'): Resvg {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}" height="${height}" viewBox="${viewBox}"><rect width="720" height="405" fill="#eeedf9"/>${drawing}</svg>`;
-  const font = previewFonts && cjkFontSource && CJK.test(drawing) ? { ...previewFonts, fontFiles: [...previewFonts.fontFiles, ...cjkFontSource.files] } : previewFonts;
+  const font =
+    fonts.previewFonts && fonts.cjkFontSource && CJK.test(drawing)
+      ? { ...fonts.previewFonts, fontFiles: [...fonts.previewFonts.fontFiles, ...fonts.cjkFontSource.files] }
+      : fonts.previewFonts;
   return new Resvg(svg, { font });
 }
 
@@ -216,21 +271,26 @@ export async function renderLinkPreviewImage(entry: PageIndexEntry, layout: 'lin
   if (hit) return hit;
   try {
     if (entry.kind !== 'doc' && entry.kind !== 'board') return undefined;
-    const drawing = (cover && coverDrawing(cover)) || await pageDrawing(entry);
-    const raster = layout === 'card' ? rasterize(drawing, 480, 323, '75 11 570 383') : rasterize(drawing);
+    const fonts = await getResolvedFonts();
+    const drawing = (cover && coverDrawing(cover)) || (await pageDrawing(entry, fonts.cjkFontSource?.family));
+    const raster = layout === 'card' ? rasterize(drawing, fonts, 480, 323, '75 11 570 383') : rasterize(drawing, fonts);
     const png = raster.render().asPng();
     if (!cover) {
       if (cache.size >= 96) cache.delete(cache.keys().next().value!);
       cache.set(key, png);
     }
     return png;
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return undefined;
   }
 }
 
 export function registerLinkPreviewImageRoute(app: FastifyInstance): void {
-  app.get<{ Querystring: { page?: string; share?: string } }>(PREVIEW_ROUTE, async (request, reply) => {
+  app.get<{ Querystring: { page?: string; share?: string } }>(
+    PREVIEW_ROUTE,
+    clusterRoute({ kind: 'queryPageOrShare', pageParam: 'page', shareParam: 'share' }, 'capability'),
+    async (request, reply) => {
     const { page, share } = request.query;
     if (typeof page !== 'string' || page.length > 128) return reply.code(404).send();
     const entry = await getEntry(page);

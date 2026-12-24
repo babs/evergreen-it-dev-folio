@@ -18,6 +18,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { pageTimerActionBodySchema, SPACE_TIMER_KEY_PREFIX, type PageTimerResponse, type PageTimerState } from '../shared/contracts.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { tooManyRequests } from './errors.js';
 import * as audience from './notifications/audience.js';
 import * as notificationSocket from './notifications/socket.js';
@@ -57,38 +58,40 @@ function respond(timer: PageTimerState | null, canControl: boolean, rev = curren
 }
 
 export function registerPageTimerRoutes(app: FastifyInstance): void {
-  app.get('/api/pages/:id/timer', async (request) => {
+  const pageRoute = clusterRoute({ kind: 'page', param: 'id' }, 'member');
+  const spaceRoute = clusterRoute({ kind: 'param', name: 'space' }, 'member');
+  app.get('/api/pages/:id/timer', pageRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     const role = await session.effectivePageRole(request.authUser!, entry);
     return respond(readTimer(id), session.roleAtLeast(role, 'editor') && mayWrite(request));
   });
 
-  app.post('/api/pages/:id/timer', async (request) => {
+  app.post('/api/pages/:id/timer', pageRoute, async (request) => {
     const { id } = request.params as { id: string };
     const body = parseBody(pageTimerActionBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
     session.requireWriteScope(request);
     const user = request.authUser!;
-    if (rateLimited('page-timer', user.id, ACTIONS_PER_MINUTE, 60_000)) throw tooManyRequests('too many timer actions, wait a moment');
+    if (await rateLimited('page-timer', user.id, ACTIONS_PER_MINUTE, 60_000)) throw tooManyRequests('too many timer actions, wait a moment');
     const change = applyTimerAction(id, body, user.name);
     if (change.changed) void fanOutTimer({ key: id, space: entry.space, entry, timer: change.timer, rev: change.rev });
     return respond(change.timer, true, change.rev);
   });
 
-  app.get('/api/spaces/:space/timer', async (request) => {
+  app.get('/api/spaces/:space/timer', spaceRoute, async (request) => {
     const { space } = request.params as { space: string };
     const role = await session.requireSpaceRole(request, space, 'viewer');
     return respond(readTimer(spaceTimerKey(space)), session.roleAtLeast(role, 'editor') && mayWrite(request));
   });
 
-  app.post('/api/spaces/:space/timer', async (request) => {
+  app.post('/api/spaces/:space/timer', spaceRoute, async (request) => {
     const { space } = request.params as { space: string };
     const body = parseBody(pageTimerActionBodySchema, request.body);
     await session.requireSpaceRole(request, space, 'editor');
     session.requireWriteScope(request);
     const user = request.authUser!;
-    if (rateLimited('page-timer', user.id, ACTIONS_PER_MINUTE, 60_000)) throw tooManyRequests('too many timer actions, wait a moment');
+    if (await rateLimited('page-timer', user.id, ACTIONS_PER_MINUTE, 60_000)) throw tooManyRequests('too many timer actions, wait a moment');
     const key = spaceTimerKey(space);
     const change = applyTimerAction(key, body, user.name);
     if (change.changed) void fanOutTimer({ key, space, timer: change.timer, rev: change.rev });

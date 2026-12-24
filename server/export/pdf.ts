@@ -21,7 +21,10 @@
  * route says so plainly instead of hanging.
  */
 import fs from 'node:fs/promises';
+import type { PoolClient } from 'pg';
 import type { Browser, Page } from 'puppeteer-core';
+import { clusterConfig, isClusterMode } from '../cluster/index.js';
+import { getPool } from '../db/pool.js';
 import { HttpError } from '../errors.js';
 import type { PageIndexEntry } from '../storage.js';
 import type { MayReadFile } from '../fileAccess.js';
@@ -112,14 +115,62 @@ const QUEUE_LIMIT = Number(process.env.EXPORT_PDF_QUEUE_LIMIT ?? 20);
 let active = 0;
 const waiting: (() => void)[] = [];
 
-async function acquire(): Promise<() => void> {
+// Cluster mode: max 1 local Chromium render per pod, bounded cluster-wide by schema-scoped PG advisory lock slots.
+let clusterLocalActive = false;
+const clusterWaiting: Array<() => void> = [];
+const CLUSTER_SLOT_POLL_MS = 250;
+const PDF_SLOT_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtextextended('folio-pdf-slot:' || $1 || ':' || COALESCE(current_schema(), ''), 0)) AS ok";
+const PDF_SLOT_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended('folio-pdf-slot:' || $1 || ':' || COALESCE(current_schema(), ''), 0))";
+const PDF_BUSY_RETRY_AFTER_SECONDS = 5;
+
+function pdfBusyError(): HttpError {
+  const err = new HttpError(503, 'PDF export slots are currently busy, try again shortly', 'pdf_export_busy');
+  err.retryAfter = PDF_BUSY_RETRY_AFTER_SECONDS;
+  return err;
+}
+
+/** How long a cluster-mode export waits for a slot before it answers 503 (read per call, so tests can shorten it). */
+export function clusterSlotWaitMs(): number {
+  const ms = Number(process.env.EXPORT_PDF_SLOT_WAIT_MS || 30_000);
+  // 0 falls back too: with no budget at all, every slot would come too late.
+  return Number.isFinite(ms) && ms > 0 ? ms : 30_000;
+}
+
+/** Takes this pod's only render slot, in arrival order; 503 past `deadline`. */
+async function enterClusterLocal(deadline: number): Promise<void> {
+  if (!clusterLocalActive) {
+    clusterLocalActive = true;
+    return;
+  }
+  if (clusterWaiting.length >= QUEUE_LIMIT) throw pdfBusyError();
+  await new Promise<void>((resolve, reject) => {
+    const grant = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      clusterWaiting.splice(clusterWaiting.indexOf(grant), 1);
+      reject(pdfBusyError());
+    }, Math.max(0, deadline - performance.now()));
+    clusterWaiting.push(grant);
+  });
+}
+
+/** Hands the pod's slot to the next waiter, or frees it. */
+function leaveClusterLocal(): void {
+  const next = clusterWaiting.shift();
+  if (next) next();
+  else clusterLocalActive = false;
+}
+
+async function acquireLocal(): Promise<() => Promise<void>> {
   if (active >= MAX_CONCURRENT) {
     if (waiting.length >= QUEUE_LIMIT) throw new HttpError(503, 'export queue is full, try again shortly');
     await new Promise<void>((resolve) => waiting.push(resolve));
   }
   active++;
   let released = false;
-  return () => {
+  return async () => {
     if (released) return;
     released = true;
     active--;
@@ -127,13 +178,85 @@ async function acquire(): Promise<() => void> {
   };
 }
 
+/**
+ * Acquires a PDF rendering slot.
+ *  - In single-instance (`off`) mode: local semaphore (`EXPORT_PDF_CONCURRENCY` / `EXPORT_PDF_QUEUE_LIMIT`).
+ *  - In cluster mode: max 1 concurrent render per pod + one of `0 .. pdfMaxConcurrent - 1` 64-bit schema-scoped
+ *    PostgreSQL session advisory locks on a dedicated checked-out `PoolClient`. Waits up to `EXPORT_PDF_SLOT_WAIT_MS`
+ *    for both, then fails with `503 Retry-After`.
+ */
+export async function acquirePdfSlot(): Promise<() => Promise<void>> {
+  if (!isClusterMode()) return acquireLocal();
+
+  const deadline = performance.now() + clusterSlotWaitMs();
+  await enterClusterLocal(deadline);
+  try {
+    for (;;) {
+      const release = await tryClusterSlot(deadline);
+      if (release) return release;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw pdfBusyError();
+      await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, CLUSTER_SLOT_POLL_MS)));
+      if (performance.now() >= deadline) throw pdfBusyError();
+    }
+  } catch (err) {
+    leaveClusterLocal();
+    throw err;
+  }
+}
+
+/** One pass over the cluster-wide slots; null when all are taken, or when `deadline` passed meanwhile. No pool connection is held between two passes. */
+async function tryClusterSlot(deadline: number): Promise<(() => Promise<void>) | null> {
+  const maxSlots = clusterConfig()?.pdfMaxConcurrent ?? 2;
+  let lost: Error | undefined;
+  const onLost = (e: Error) => {
+    lost ??= e;
+  };
+  const client: PoolClient = await getPool().connect();
+  client.on('error', onLost);
+  const free = (err?: Error) => {
+    client.off('error', onLost);
+    // A broken connection is destroyed, so Postgres drops its session advisory lock immediately.
+    client.release(err);
+  };
+  const unlock = async (slot: number) => {
+    if (!lost) await client.query(PDF_SLOT_UNLOCK_SQL, [String(slot)]).catch(onLost);
+    free(lost);
+  };
+
+  try {
+    for (let slot = 0; slot < maxSlots; slot++) {
+      // The pool checkout or the slots before this one may have used up the budget.
+      if (performance.now() >= deadline) break;
+      const res = await client.query<{ ok: boolean }>(PDF_SLOT_LOCK_SQL, [String(slot)]);
+      if (res.rows[0]?.ok !== true) continue;
+      // The query itself may have outlasted the budget: the caller answers 503.
+      if (performance.now() >= deadline) {
+        await unlock(slot);
+        return null;
+      }
+      let released = false;
+      return async () => {
+        if (released) return;
+        released = true;
+        await unlock(slot).finally(leaveClusterLocal);
+      };
+    }
+  } catch (err) {
+    free(lost ?? (err instanceof Error ? err : new Error(String(err))));
+    throw err;
+  }
+  free(lost);
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // rendering
 // ---------------------------------------------------------------------------
 
 const RENDER_TIMEOUT_MS = Number(process.env.EXPORT_PDF_TIMEOUT_MS ?? 60_000);
-// Read per call, not once at import: the value never changes in production, and a test can then set it.
-const allowRemoteAssets = (): boolean => process.env.EXPORT_ALLOW_REMOTE_ASSETS === '1';
+// Read per call, not once at import: tests can toggle it, and cluster mode always enforces false as defense in depth.
+export const allowRemoteAssets = (): boolean => !isClusterMode() && process.env.EXPORT_ALLOW_REMOTE_ASSETS === '1';
 
 /**
  * Sent with every locked page, inside the document: the same "data: and
@@ -234,7 +357,7 @@ export interface RenderPdfOptions {
 
 export async function renderPdf(opts: RenderPdfOptions): Promise<Buffer> {
   const doc = await buildPrintDocument(opts);
-  const release = await acquire();
+  const release = await acquirePdfSlot();
   try {
     const browser = await getBrowser();
     const { page, setHtml, close } = await openLockedPage(browser, { allowRemote: allowRemoteAssets() });
@@ -255,7 +378,7 @@ export async function renderPdf(opts: RenderPdfOptions): Promise<Buffer> {
       await close();
     }
   } finally {
-    release();
+    await release();
   }
 }
 
@@ -267,7 +390,7 @@ export async function renderPdf(opts: RenderPdfOptions): Promise<Buffer> {
  */
 export async function rasterizeSvg(svg: string, width = 1000): Promise<Buffer | null> {
   if (!(await isChromiumAvailable())) return null;
-  const release = await acquire();
+  const release = await acquirePdfSlot();
   try {
     const browser = await getBrowser();
     // Always locked, whatever EXPORT_ALLOW_REMOTE_ASSETS says: the SVG is author-controlled, and the
@@ -287,6 +410,6 @@ export async function rasterizeSvg(svg: string, width = 1000): Promise<Buffer | 
   } catch {
     return null; // a board that will not rasterize must not fail the whole DOCX
   } finally {
-    release();
+    await release();
   }
 }

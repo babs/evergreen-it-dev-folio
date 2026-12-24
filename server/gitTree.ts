@@ -41,16 +41,14 @@
  * fail outright for that one rare case, a clone that fails with exactly
  * that message is retried once as a full (non-shallow) clone.
  */
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { spawnGit } from './cluster/gitExec.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
 import { assertRemoteAllowed, GitError } from './git.js';
 import { ensureAskpassScript } from './gitCredentials.js';
-
-const execFileAsync = promisify(execFile);
 
 // Shallow/bare clones of a repo the user is actively picking a folder from in
 // a dialog: generous enough for a real (if slow) remote, but this is an
@@ -67,11 +65,28 @@ const MAX_BUFFER = 64 * 1024 * 1024; // matches git.ts's own MAX_BUFFER
 /** ~10 minutes, per DEV-PLAN round 19's own suggestion. Overridable per-call ONLY for tests (see invalidateGitTreeCache for the non-time-based alternative tests use instead, where possible). */
 const DEFAULT_CACHE_TTL_MS = 10 * 60_000;
 
-async function execGitTree(cwd: string, args: string[], env: NodeJS.ProcessEnv | undefined, timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
+async function execGitTree(
+  cwd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv | undefined,
+  timeoutMs: number,
+  remoteUrl?: string,
+): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await execFileAsync('git', args, { cwd, timeout: timeoutMs, maxBuffer: MAX_BUFFER, env: { ...process.env, ...env } });
+    const { stdout, stderr } = await spawnGit({
+      cwd,
+      args,
+      env,
+      timeoutMs,
+      maxBuffer: MAX_BUFFER,
+      encoding: 'utf8',
+      mode: 'no-space',
+      remoteUrl,
+    });
+    return { stdout, stderr };
   } catch (err) {
-    const e = err as { stdout?: string; stderr?: string; message: string };
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    const e = err as { stderr?: string; message: string };
     throw new GitError(args, e.stderr?.trim() ? e.stderr : e.message);
   }
 }
@@ -147,13 +162,13 @@ async function cachedCloneDir(repoUrl: string, branch: string, token: string | u
       env.FOLIO_ONEOFF_TOKEN = token;
     }
     try {
-      await execGitTree('.', ['clone', '--bare', '--depth', '1', '--branch', branch, '--single-branch', repoUrl, dir], env, CLONE_TIMEOUT_MS);
+      await execGitTree('.', ['clone', '--bare', '--depth', '1', '--branch', branch, '--single-branch', repoUrl, dir], env, CLONE_TIMEOUT_MS, repoUrl);
     } catch (err) {
       if (err instanceof GitError && /dumb http transport does not support shallow/i.test(err.stderr)) {
         // Confirmed real behavior (see module doc comment) -- one legacy transport
         // that can't do shallow at all. Retry once, full history, same dest dir.
         await rmDir(dir);
-        await execGitTree('.', ['clone', '--bare', '--branch', branch, '--single-branch', repoUrl, dir], env, CLONE_TIMEOUT_MS);
+        await execGitTree('.', ['clone', '--bare', '--branch', branch, '--single-branch', repoUrl, dir], env, CLONE_TIMEOUT_MS, repoUrl);
       } else {
         throw err;
       }
@@ -207,12 +222,12 @@ export async function listRepoTreeDirs(
   const cleanPath = relPath.replace(/^\/+/, '').replace(/\/+$/, '');
   const spec = `${branch}:${cleanPath}`;
   // Defense in depth: `spec` travels to `git ls-tree` as ONE standalone
-  // positional argv element (never shell-interpolated -- execFile with an
-  // args array throughout this module) -- but if it started with "-", git's
-  // OWN arg parser could still mistake it for a flag rather than the
-  // tree-ish it's meant to be. branch is the only piece that can put a "-"
-  // at position 0 of `spec` (an empty/absent path never does, and `path`
-  // itself never reaches position 0 -- it's always preceded by "branch:").
+  // positional argv element (never shell-interpolated -- args array throughout
+  // this module) -- but if it started with "-", git's OWN arg parser could
+  // still mistake it for a flag rather than the tree-ish it's meant to be.
+  // branch is the only piece that can put a "-" at position 0 of `spec` (an
+  // empty/absent path never does, and `path` itself never reaches position 0
+  // -- it's always preceded by "branch:").
   if (spec.startsWith('-')) throw new Error('invalid branch name');
 
   const dir = await cachedCloneDir(repoUrl, branch, token, userId, cacheTtlMs);

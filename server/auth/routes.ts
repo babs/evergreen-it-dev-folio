@@ -26,6 +26,7 @@ import * as userConfluenceCredentials from '../userConfluenceCredentials.js';
 import { saveConfluenceCredentialBodySchema } from '../userConfluenceCredentials.js';
 import type { ConfluenceCredentialInfo } from '../userConfluenceCredentials.js';
 import { recordAudit } from '../audit.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { assertNotDemo, assertNotDemoAccount, demoInfoFor, isDemoAccountEmail } from '../demo.js';
 import { VISITOR_HEADER, analyticsConfig, rememberVisitor } from '../analytics.js';
 import { sentryWebConfig } from '../sentry.js';
@@ -55,7 +56,8 @@ async function resolveUserIdentifier(identifier: string) {
 
 /** GET /api/auth/state, POST /api/auth/setup, POST /api/auth/login — the only public auth routes. */
 export function registerPublicAuthRoutes(app: FastifyInstance): void {
-  app.get('/api/auth/state', async (request) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/auth/state', noneRoute, async (request) => {
     const user = await session.userForRequest(request);
     const state: AuthState = {
       needsSetup: !(await store.hasAnyUsers()),
@@ -73,7 +75,7 @@ export function registerPublicAuthRoutes(app: FastifyInstance): void {
     return state;
   });
 
-  app.post('/api/auth/setup', async (request, reply) => {
+  app.post('/api/auth/setup', noneRoute, async (request, reply) => {
     if (await store.hasAnyUsers()) throw conflict('setup has already been completed');
     const body = parseBody(setupBodySchema, request.body);
     const passwordHash = await hashPassword(body.password);
@@ -84,7 +86,7 @@ export function registerPublicAuthRoutes(app: FastifyInstance): void {
     return toAuthState(user);
   });
 
-  app.post('/api/auth/login', async (request, reply) => {
+  app.post('/api/auth/login', noneRoute, async (request, reply) => {
     const rl = await session.checkLoginRateLimit(request.ip);
     if (rl.limited) {
       reply.header('Retry-After', String(rl.retryAfterSeconds));
@@ -120,7 +122,8 @@ export function registerPublicAuthRoutes(app: FastifyInstance): void {
 
 /** Everything else: requires a session (registered in index.ts's protected scope). */
 export function registerProtectedAuthRoutes(app: FastifyInstance): void {
-  app.post('/api/auth/logout', async (request, reply) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.post('/api/auth/logout', noneRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     const token = request.cookies?.[session.SESSION_COOKIE_NAME];
     if (token) await store.destroySession(token);
@@ -130,7 +133,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
 
   // --- Instance-admin user management --------------------------------
 
-  app.get('/api/users', async (request) => {
+  app.get('/api/users', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     session.requireInstanceAdmin(request);
     return { users: await store.listUsers() };
@@ -145,7 +148,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
    * memberships loop — a membership row's FK is on the new user's id, so it
    * can't exist before the user does.
    */
-  app.post('/api/users', async (request, reply) => {
+  app.post('/api/users', noneRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     session.requireInstanceAdmin(request);
     const body = parseBody(createUserBodySchema, request.body);
@@ -163,7 +166,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
     return user;
   });
 
-  app.patch('/api/users/:id', async (request) => {
+  app.patch('/api/users/:id', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     session.requireInstanceAdmin(request);
     const { id } = request.params as { id: string };
@@ -194,7 +197,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
 
   // --- Space membership (instance admin or space admin: canAdministerSpace, no content access) --------------------------------
 
-  app.get('/api/spaces/:space/members', async (request) => {
+  app.get('/api/spaces/:space/members', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
     await session.requireSpaceAdministrator(request, space);
@@ -203,7 +206,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
     return response;
   });
 
-  app.put('/api/spaces/:space/members/:identifier', async (request) => {
+  app.put('/api/spaces/:space/members/:identifier', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing space members and roles');
     session.requireCookieAuth(request);
     const { space, identifier } = request.params as { space: string; identifier: string };
@@ -222,7 +225,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
     return info;
   });
 
-  app.delete('/api/spaces/:space/members/:identifier', async (request) => {
+  app.delete('/api/spaces/:space/members/:identifier', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Removing a space member');
     session.requireCookieAuth(request);
     const { space, identifier } = request.params as { space: string; identifier: string };
@@ -241,7 +244,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
   // --- @mentions (round 15) --------------------------------------------
 
   /** GET /api/spaces/:space/mentionable — viewer+ (same gate as reading anything else in the space). */
-  app.get('/api/spaces/:space/mentionable', async (request) => {
+  app.get('/api/spaces/:space/mentionable', noneRoute, async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'viewer');
     const users: MentionableUser[] = await store.listMentionableUsers(space, true);
@@ -251,7 +254,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
   // --- Preferences (round 10: i18n; round 15: @mention username;
   //     round 28: own display name) --------------------------------------
 
-  app.patch('/api/me/preferences', async (request) => {
+  app.patch('/api/me/preferences', noneRoute, async (request) => {
     session.requireWriteScope(request);
     // usernameSchema's regex only accepts already-lower-case input -- normalize
     // BEFORE the zod parse below, so e.g. "JohnDoe" is accepted (as "johndoe")
@@ -279,25 +282,25 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
 
   // --- Stars -----------------------------------------------------------
 
-  app.get('/api/me/stars', async (request) => {
+  app.get('/api/me/stars', noneRoute, async (request) => {
     return store.getStars(request.authUser!.id);
   });
 
-  app.put('/api/me/stars/space/:slug', async (request) => {
+  app.put('/api/me/stars/space/:slug', noneRoute, async (request) => {
     session.requireWriteScope(request);
     const { slug } = request.params as { slug: string };
     const body = parseBody(setStarBodySchema, request.body);
     return store.setSpaceStar(request.authUser!.id, slug, body.starred);
   });
 
-  app.put('/api/me/stars/page/:id', async (request) => {
+  app.put('/api/me/stars/page/:id', noneRoute, async (request) => {
     session.requireWriteScope(request);
     const { id } = request.params as { id: string };
     const body = parseBody(setStarBodySchema, request.body);
     return store.setPageStar(request.authUser!.id, id, body.starred);
   });
 
-  app.put('/api/me/stars/emoji/:key', async (request) => {
+  app.put('/api/me/stars/emoji/:key', noneRoute, async (request) => {
     session.requireWriteScope(request);
     // Fastify's router (find-my-way) decodes the path param for us — an emoji in the
     // URL path arrives here already URL-decoded, not still percent-escaped.
@@ -311,13 +314,13 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
   // list, mint, or revoke tokens (no self-escalation / persistence via the API
   // it's itself authenticating with). ---------------------------------------
 
-  app.get('/api/me/tokens', async (request) => {
+  app.get('/api/me/tokens', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const tokens: ApiTokenInfo[] = await store.listApiTokens(request.authUser!.id);
     return { tokens };
   });
 
-  app.post('/api/me/tokens', async (request, reply) => {
+  app.post('/api/me/tokens', noneRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     assertNotDemo('Creating API tokens');
     const body = parseBody(createApiTokenBodySchema, request.body);
@@ -327,7 +330,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
     return created;
   });
 
-  app.delete('/api/me/tokens/:id', async (request) => {
+  app.delete('/api/me/tokens/:id', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const { id } = request.params as { id: string };
     const revoked = await store.revokeApiToken(request.authUser!.id, id);
@@ -341,13 +344,13 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
   // git PAT either. Listing never returns the token itself (GitCredentialInfo
   // has no token field at all) — only host/provider/label/createdAt. ---------
 
-  app.get('/api/me/git-credentials', async (request) => {
+  app.get('/api/me/git-credentials', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const credentials: GitCredentialInfo[] = await userGitCredentials.listForUser(request.authUser!.id);
     return { credentials };
   });
 
-  app.post('/api/me/git-credentials', async (request, reply) => {
+  app.post('/api/me/git-credentials', noneRoute, async (request, reply) => {
     assertNotDemo('Saving git credentials');
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
@@ -358,7 +361,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
     return created;
   });
 
-  app.delete('/api/me/git-credentials/:id', async (request) => {
+  app.delete('/api/me/git-credentials/:id', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const { id } = request.params as { id: string };
     const deleted = await userGitCredentials.deleteCredential(request.authUser!.id, id);
@@ -373,13 +376,13 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
   // never returns the token itself (ConfluenceCredentialInfo has no token
   // field) — only host/kind/label/email(cloud only)/createdAt. -----------
 
-  app.get('/api/me/confluence-credentials', async (request) => {
+  app.get('/api/me/confluence-credentials', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const credentials: ConfluenceCredentialInfo[] = await userConfluenceCredentials.listForUser(request.authUser!.id);
     return { credentials };
   });
 
-  app.post('/api/me/confluence-credentials', async (request, reply) => {
+  app.post('/api/me/confluence-credentials', noneRoute, async (request, reply) => {
     assertNotDemo('Saving Confluence credentials');
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
@@ -393,7 +396,7 @@ export function registerProtectedAuthRoutes(app: FastifyInstance): void {
     return created;
   });
 
-  app.delete('/api/me/confluence-credentials/:id', async (request) => {
+  app.delete('/api/me/confluence-credentials/:id', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const { id } = request.params as { id: string };
     const deleted = await userConfluenceCredentials.deleteCredential(request.authUser!.id, id);

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
@@ -12,10 +12,14 @@ import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { setUpTestSchema, deleteTestSpace } from './db/testSchema.js';
 import { query } from './db/pool.js';
+import { configureCluster, setClusterRuntime } from './cluster/index.js';
+import type { ClusterConfig } from './cluster/config.js';
 import * as storage from './storage.js';
 import * as authStore from './auth/store.js';
 import * as userConfluenceCredentials from './userConfluenceCredentials.js';
 import {
+  __clearImportJobCacheForTests,
+  __flushImportJobPersistenceForTests,
   applyStorageRepairs,
   assignPaths,
   bgClass,
@@ -30,6 +34,7 @@ import {
   extractJiraIssueKeys,
   normalizeUnresolvedConfluenceHref,
   getJob,
+  getJobOwner,
   hexToBgToken,
   parseConfluenceUrl,
   parseHexColor,
@@ -51,10 +56,10 @@ process.env.FOLIO_CONFLUENCE_PRIVATE_HOSTS = '127.0.0.1';
 const NOOP_CTX: PageConversionContext = { resolveLink: () => undefined, resolveImage: () => undefined };
 
 /** Polls `check` until it returns true or `timeoutMs` elapses. */
-async function pollUntil(check: () => boolean, timeoutMs = 10_000, intervalMs = 100): Promise<void> {
+async function pollUntil(check: () => boolean | Promise<boolean>, timeoutMs = 10_000, intervalMs = 100): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (check()) return;
+    if (await check()) return;
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error(`pollUntil: condition not met within ${timeoutMs}ms`);
@@ -1012,9 +1017,9 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
     // correct from its very first (queued/running) state, not just once it finishes.
     expect(job.targetSpace).toBe(resolved.slug);
 
-    await pollUntil(() => getJob(job.id)?.status === 'error', 15_000);
-    expect(getJob(job.id)?.error).toBeTruthy();
-    expect(getJob(job.id)?.error).not.toContain('irrelevant-for-this-test'); // token never leaks into the error
+    await pollUntil(async () => (await getJob(job.id))?.status === 'error', 15_000);
+    expect((await getJob(job.id))?.error).toBeTruthy();
+    expect((await getJob(job.id))?.error).not.toContain('irrelevant-for-this-test'); // token never leaks into the error
 
     // The space itself is untouched by the later network failure -- it was
     // already fully created (and the creator already admin) before the walk began.
@@ -1046,8 +1051,8 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
         user.id,
         { name: user.name, email: user.email },
       );
-      await pollUntil(() => ['done', 'error'].includes(getJob(job.id)!.status), 10_000);
-      expect(getJob(job.id)).toMatchObject({ status: 'error', error: 'the account that started this import is deactivated' });
+      await pollUntil(async () => ['done', 'error'].includes((await getJob(job.id))!.status), 10_000);
+      expect(await getJob(job.id)).toMatchObject({ status: 'error', error: 'the account that started this import is deactivated' });
       expect(await storage.listEntryMetadata(slug)).toHaveLength(before);
     } finally {
       server.close();
@@ -1070,9 +1075,9 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
         { name: user.name, email: user.email },
       );
 
-      await pollUntil(() => getJob(job.id)?.status === 'done', 15_000);
-      expect(getJob(job.id)?.error).toBeNull();
-      expect(getJob(job.id)?.targetSpace).toBe(resolved.slug);
+      await pollUntil(async () => (await getJob(job.id))?.status === 'done', 15_000);
+      expect((await getJob(job.id))?.error).toBeNull();
+      expect((await getJob(job.id))?.targetSpace).toBe(resolved.slug);
 
       const rootPage = await storage.resolve(resolved.slug, ''); // '' -> falls back to the space's own index.md
       const body = await storage.readFreshDocBody(rootPage.id);
@@ -1100,8 +1105,8 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
         user.id,
         { name: user.name, email: user.email },
       );
-      await pollUntil(() => getJob(job.id)?.status === 'done', 15_000);
-      expect(getJob(job.id)?.error).toBeNull();
+      await pollUntil(async () => (await getJob(job.id))?.status === 'done', 15_000);
+      expect((await getJob(job.id))?.error).toBeNull();
 
       // The space home is untouched ...
       const homeAfter = await storage.resolve(slug, '');
@@ -1190,8 +1195,8 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
         { name: user.name, email: user.email },
       );
 
-      await pollUntil(() => getJob(job.id)?.status === 'done', 15_000);
-      expect(getJob(job.id)?.error).toBeNull();
+      await pollUntil(async () => (await getJob(job.id))?.status === 'done', 15_000);
+      expect((await getJob(job.id))?.error).toBeNull();
 
       const rootPage = await storage.resolve(resolved.slug, '');
       const body = await storage.readFreshDocBody(rootPage.id);
@@ -1247,8 +1252,8 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
           user.id,
           { name: user.name, email: user.email },
         );
-        await pollUntil(() => getJob(job.id)?.status === 'done', 15_000);
-        expect(getJob(job.id)?.error).toBeNull();
+        await pollUntil(async () => (await getJob(job.id))?.status === 'done', 15_000);
+        expect((await getJob(job.id))?.error).toBeNull();
 
         expect(authHeaders).toContain('Bearer saved-pat-token'); // proves the DECRYPTED token was actually used, not just returned
       } finally {
@@ -1276,8 +1281,8 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
           user.id,
           { name: user.name, email: user.email },
         );
-        await pollUntil(() => getJob(job.id)?.status === 'done', 15_000);
-        expect(getJob(job.id)?.error).toBeNull();
+        await pollUntil(async () => (await getJob(job.id))?.status === 'done', 15_000);
+        expect((await getJob(job.id))?.error).toBeNull();
 
         const expectedHeader = `Basic ${Buffer.from('me@example.com:atl-token').toString('base64')}`;
         expect(authHeaders).toContain(expectedHeader);
@@ -1310,8 +1315,8 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
           user.id,
           { name: user.name, email: user.email },
         );
-        await pollUntil(() => getJob(job1.id)?.status === 'done', 15_000);
-        expect(getJob(job1.id)?.error).toBeNull();
+        await pollUntil(async () => (await getJob(job1.id))?.status === 'done', 15_000);
+        expect((await getJob(job1.id))?.error).toBeNull();
 
         // The credential is now saved for this host, decrypted token intact.
         expect(await userConfluenceCredentials.getDecryptedTokenForHost(user.id, host)).toEqual({ token: 'first-run-token', kind: 'pat' });
@@ -1329,8 +1334,8 @@ describe('confluenceImport.ts: targetSpace bug fix (real PG + a real local mock 
           user.id,
           { name: user.name, email: user.email },
         );
-        await pollUntil(() => getJob(job2.id)?.status === 'done', 15_000);
-        expect(getJob(job2.id)?.error).toBeNull();
+        await pollUntil(async () => (await getJob(job2.id))?.status === 'done', 15_000);
+        expect((await getJob(job2.id))?.error).toBeNull();
 
         // Both runs actually authenticated on the wire with the SAME decrypted token.
         expect(authHeaders.filter((h) => h === 'Bearer first-run-token').length).toBeGreaterThanOrEqual(2);
@@ -2088,4 +2093,164 @@ describe('macros that used to vanish, and heading/list shape', () => {
     expect(md).toContain('Second paragraph');
     expect(md).not.toBe('-   First paragraph Second paragraph');
   });
+});
+
+describe('confluenceImport.ts: cluster_import_jobs PG persistence & SSRF guard (010-AC3, 010-AC9)', () => {
+  let teardownSchema: () => Promise<void>;
+
+  beforeAll(async () => {
+    teardownSchema = await setUpTestSchema();
+  });
+
+  afterAll(async () => {
+    configureCluster(null);
+    await teardownSchema();
+  });
+
+  const makeClusterCfg = (overrides: Partial<ClusterConfig> = {}): ClusterConfig => ({
+    mode: 'active-active',
+    leaseTtlMs: 10_000,
+    renewIntervalMs: 3_000,
+    leaseMarginMs: 1_500,
+    handoverTimeoutMs: 25_000,
+    mountCheck: 'off',
+    codeVersion: '0.0.0-test',
+    secretFingerprint: 'f'.repeat(64),
+    internalPort: 4872,
+    internalBind: '0.0.0.0',
+    advertiseAddr: '10.0.0.1:4872',
+    mtls: null,
+    publicUrl: 'https://folio.example.com',
+    trustProxyCidrs: ['10.0.0.0/8'],
+    internalAllowlist: [],
+    allowGitSsh: false,
+    trustOperatorProxyDns: false,
+    pdfMaxConcurrent: 2,
+    ...overrides,
+  });
+
+  it('persists import jobs in cluster_import_jobs so a peer pod with empty memory can read owner and status (010-AC9)', async () => {
+    const user = await authStore.createUser({ email: `cluster-jobs-${Date.now()}@example.com`, name: 'Importer', passwordHash: 'x', isAdmin: false });
+    const { base, server } = await startMockConfluence('77', 'Cross Pod Page', '<p>Synced via PG.</p>');
+    let slug: string | undefined;
+    try {
+      configureCluster(null);
+      const resolved = await resolveOrCreateTargetSpace(`Cluster Jobs ${Date.now()}`, user.id);
+      slug = resolved.slug;
+
+      const job = startImportJob(
+        { pageUrl: `${base}/wiki/spaces/ENG/pages/77/Cross`, auth: { kind: 'pat', token: 'secret-tok' }, targetPath: '', includeChildren: false, targetSpace: slug },
+        user.id,
+        { name: user.name, email: user.email },
+      );
+
+      await pollUntil(async () => (await getJob(job.id))?.status === 'done', 15_000);
+      await __clearImportJobCacheForTests();
+
+      // Local in-memory map is now empty (simulating peer pod B); both owner and status come from PG.
+      expect(await getJobOwner(job.id)).toBe(user.id);
+      const fromPg = await getJob(job.id);
+      expect(fromPg).toMatchObject({
+        id: job.id,
+        status: 'done',
+        total: 1,
+        done: 1,
+        error: null,
+        targetSpace: slug,
+      });
+      expect(JSON.stringify(fromPg)).not.toContain('secret-tok');
+
+      // Expired rows are not returned.
+      await query("UPDATE cluster_import_jobs SET expires_at = now() - interval '1 minute' WHERE id = $1", [job.id]);
+      expect(await getJob(job.id)).toBeUndefined();
+      expect(await getJobOwner(job.id)).toBeUndefined();
+    } finally {
+      await __flushImportJobPersistenceForTests();
+      await new Promise((r) => server.close(r));
+      if (slug) await deleteTestSpace(slug);
+    }
+  }, 20_000);
+
+  it('blocks non-allowlisted loopback and cluster internal port in cluster mode; only FOLIO_CONFLUENCE_PRIVATE_HOSTS opens a private host, not the cluster allowlist (010-AC3)', async () => {
+    const user = await authStore.createUser({ email: `cluster-ssrf-${Date.now()}@example.com`, name: 'Ssrf', passwordHash: 'x', isAdmin: false });
+    const { base, server, authHeaders } = await startMockConfluence('88', 'Guarded Page', '<p>Safe.</p>');
+    const port = (server.address() as AddressInfo).port;
+    let slug: string | undefined;
+    vi.stubEnv('FOLIO_CONFLUENCE_PRIVATE_HOSTS', '');
+    try {
+      const resolved = await resolveOrCreateTargetSpace(`Cluster SSRF ${Date.now()}`, user.id);
+      slug = resolved.slug;
+
+      // 1. Cluster mode without allowlist blocks loopback without hitting the mock server.
+      configureCluster(makeClusterCfg({ internalAllowlist: [] }));
+      const blockedJob = startImportJob(
+        { pageUrl: `${base}/wiki/spaces/ENG/pages/88/Guarded`, auth: { kind: 'pat', token: 'tok-1' }, targetPath: '', includeChildren: false, targetSpace: slug },
+        user.id,
+        { name: user.name, email: user.email },
+      );
+      await pollUntil(async () => (await getJob(blockedJob.id))?.status === 'error', 10_000);
+      expect(authHeaders).toEqual([]);
+
+      // 2. Cluster internal port remains blocked even when 127.0.0.1 is allowlisted.
+      configureCluster(makeClusterCfg({ internalPort: port, internalAllowlist: ['127.0.0.1'] }));
+      const internalPortJob = startImportJob(
+        { pageUrl: `${base}/wiki/spaces/ENG/pages/88/Guarded`, auth: { kind: 'pat', token: 'tok-2' }, targetPath: '', includeChildren: false, targetSpace: slug },
+        user.id,
+        { name: user.name, email: user.email },
+      );
+      await pollUntil(async () => (await getJob(internalPortJob.id))?.status === 'error', 10_000);
+      expect((await getJob(internalPortJob.id))?.error).toMatch(/internal port/);
+      expect(authHeaders).toEqual([]);
+
+      // 3a. The cluster allowlist is the operator's, for Git and the like: it opens nothing to a person who types an address.
+      configureCluster(makeClusterCfg({ internalPort: 4872, internalAllowlist: ['127.0.0.1'] }));
+      const allowlistedJob = startImportJob(
+        { pageUrl: `${base}/wiki/spaces/ENG/pages/88/Guarded`, auth: { kind: 'pat', token: 'tok-3' }, targetPath: '', includeChildren: false, targetSpace: slug },
+        user.id,
+        { name: user.name, email: user.email },
+      );
+      await pollUntil(async () => (await getJob(allowlistedJob.id))?.status === 'error', 10_000);
+      expect((await getJob(allowlistedJob.id))?.error).toMatch(/FOLIO_CONFLUENCE_PRIVATE_HOSTS/);
+      expect(authHeaders).toEqual([]);
+
+      // 3b. Listed in FOLIO_CONFLUENCE_PRIVATE_HOSTS, the host passes and the import completes with a held space lease.
+      vi.stubEnv('FOLIO_CONFLUENCE_PRIVATE_HOSTS', '127.0.0.1');
+      configureCluster(makeClusterCfg({ internalPort: 4872, internalAllowlist: [] }));
+      const podId = randomUUID();
+      await query(
+        `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, cluster_mode, started_at, lease_until)
+         VALUES ($1, '0.0.0-test', 84, '085_cluster_active_active.sql', 'active-active', now(), now() + interval '5 minutes')`,
+        [podId],
+      );
+      await query(
+        `INSERT INTO space_owners (space_slug, pod_id, term, claimed_at)
+         VALUES ($1, $2, 1, now())
+         ON CONFLICT (space_slug) DO UPDATE SET pod_id = EXCLUDED.pod_id, term = EXCLUDED.term`,
+        [slug, podId],
+      );
+      setClusterRuntime({
+        state: 'ready',
+        podId,
+        isServing: () => true,
+        getHeldLease: () => ({ podId, term: 1n, generation: 1 }),
+        getHeldSpaceLease: () => ({ podId, term: 1n, generation: 1 }),
+        fencePod: () => {},
+      });
+      const okJob = startImportJob(
+        { pageUrl: `${base}/wiki/spaces/ENG/pages/88/Guarded`, auth: { kind: 'pat', token: 'tok-4' }, targetPath: '', includeChildren: false, targetSpace: slug },
+        user.id,
+        { name: user.name, email: user.email },
+      );
+      await pollUntil(async () => (await getJob(okJob.id))?.status === 'done', 15_000);
+      expect((await getJob(okJob.id))?.error).toBeNull();
+      expect(authHeaders.length).toBeGreaterThan(0);
+    } finally {
+      vi.unstubAllEnvs();
+      setClusterRuntime(null);
+      configureCluster(null);
+      await __flushImportJobPersistenceForTests();
+      await new Promise((r) => server.close(r));
+      if (slug) await deleteTestSpace(slug);
+    }
+  }, 20_000);
 });

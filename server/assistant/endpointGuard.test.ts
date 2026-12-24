@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { configureCluster } from '../cluster/index.js';
+import type { ClusterConfig } from '../cluster/config.js';
 import { assertAllowedEndpoint, EndpointGuardError, isMetadataAddress, validateBaseUrl } from './endpointGuard.js';
 
 const resolveTo = (...addresses: string[]) => async () => addresses;
@@ -79,5 +81,55 @@ describe('assertAllowedEndpoint', () => {
     const failing = async (): Promise<string[]> => { throw new Error('ENOTFOUND'); };
     await expect(assertAllowedEndpoint('https://nope.example.com/v1', 'user', failing)).rejects.toThrow(/resolved/);
     await expect(assertAllowedEndpoint('https://nope.example.com/v1', 'instance', failing)).resolves.toBe('https://nope.example.com/v1');
+  });
+});
+
+describe('cluster mode SSRF enforcement (010-AC3)', () => {
+  const clusterCfg = (internalAllowlist: string[] = []): ClusterConfig => ({
+    mode: 'active-active',
+    leaseTtlMs: 10_000,
+    renewIntervalMs: 3_000,
+    leaseMarginMs: 1_500,
+    handoverTimeoutMs: 25_000,
+    mountCheck: 'off',
+    codeVersion: '0.0.0-test',
+    secretFingerprint: 'c'.repeat(64),
+    internalPort: 4872,
+    internalBind: '0.0.0.0',
+    advertiseAddr: '10.0.0.1:4872',
+    mtls: null,
+    publicUrl: 'https://folio.example.com',
+    trustProxyCidrs: ['10.0.0.0/8'],
+    internalAllowlist,
+    allowGitSsh: false,
+    trustOperatorProxyDns: false,
+    pdfMaxConcurrent: 2,
+  });
+
+  afterEach(() => {
+    configureCluster(null);
+  });
+
+  it('blocks the cluster internal port and non-allowlisted private targets even on instance and environment scopes', async () => {
+    configureCluster(clusterCfg(['10.0.0.0/8', 'llm.internal.acme.example']));
+
+    for (const scope of ['instance', 'environment'] as const) {
+      // Unconditional internal port block even when allowlisted.
+      expect(() => validateBaseUrl('http://127.0.0.1:4872/v1', scope)).toThrow(/internal port/);
+      expect(() => validateBaseUrl('http://10.0.0.5:4872/v1', scope)).toThrow(/internal port/);
+      await expect(assertAllowedEndpoint('http://llm.internal.acme.example:4872/v1', scope, resolveTo('10.0.0.5'))).rejects.toThrow(/internal port/);
+
+      // Non-allowlisted private IP blocked in cluster mode.
+      expect(() => validateBaseUrl('http://192.168.1.20:8000/v1', scope)).toThrow(EndpointGuardError);
+
+      // Allowlisted private target on non-internal port allowed.
+      expect(validateBaseUrl('http://10.0.0.5:8000/v1', scope)).toBe('http://10.0.0.5:8000/v1');
+      await expect(assertAllowedEndpoint('http://llm.internal.acme.example:8000/v1', scope, resolveTo('192.168.5.10'))).resolves.toBe(
+        'http://llm.internal.acme.example:8000/v1',
+      );
+    }
+
+    // Space/user scopes remain strictly public HTTPS only, ignoring FOLIO_CLUSTER_INTERNAL_ALLOWLIST.
+    await expect(assertAllowedEndpoint('https://llm.internal.acme.example/v1', 'space', resolveTo('10.0.0.5'))).rejects.toThrow(/public https/);
   });
 });

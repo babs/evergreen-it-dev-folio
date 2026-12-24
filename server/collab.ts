@@ -21,6 +21,7 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import type { Duplex } from 'node:stream';
 import * as Y from 'yjs';
 import * as WS from 'ws';
 import * as decoding from 'lib0/decoding';
@@ -35,7 +36,7 @@ import * as pageIndex from './indexV2/store.js';
 import { dirOf as wikiDirOf } from './wikilinks.js';
 import { movedCanvasPath, rewriteCanvasStrings } from '../shared/canvas/index.js';
 import { resolveRelative } from './indexV2/resolve.js';
-import { accessMark, resolveCollabAccess, trackCollabSocket, type CollabCredentials } from './collabAccess.js';
+import { accessMark, resolveCollabAccess, trackCollabSocket, type CollabAccess, type CollabCredentials } from './collabAccess.js';
 import { query, queryOne } from './db/pool.js';
 import type { GitIdentity } from './git.js';
 import { pauseSpaceWrites, resumeSpaceWrites, withSpaceWrite } from './spaceWrites.js';
@@ -66,7 +67,14 @@ import { orderBoardElements, placeBoundTexts, withBoardIndexes } from './boardOr
 import type { ExcalidrawElement, ExcalidrawScene } from './confluenceWhiteboard.js';
 import { trackConnection } from './liveConnections.js';
 import * as cluster from './cluster/index.js';
-import { readRepoTextFile } from './cluster/lateWrite.js';
+import { stripPublicInternalHeaders } from './cluster/internalAuth.js';
+import { getInternalRpcTransport, type InternalRpcTransport, type OwnedSpaceLeaseInfo } from './cluster/internalRpc.js';
+import { writeUpgradeRejection, type VerifiedInternalMeta } from './cluster/internalServer.js';
+import type { ClientIdentity } from './cluster/relay.js';
+import { runWithSingleRunnerLock } from './cluster/singleRunner.js';
+import { getActiveSpaceContext, runWithSpaceContext, SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
+import { spaceTx } from './cluster/spaceTx.js';
 
 interface PersistenceHooks {
   bindState: (docName: string, doc: Y.Doc) => Promise<void> | void;
@@ -503,7 +511,7 @@ export async function reapplyUnmerged(docName: string, ydoc: Y.Doc): Promise<boo
       unmergedRooms.delete(docName);
       return true;
     }
-    const raw = await readRepoTextFile(entry.absPath);
+    const raw = await spaceFs.readTextFile(entry.absPath);
     // No reconciliation has taken place while both versions are still in the file.
     if (GIT_CONFLICT_MARKER_RE.test(raw)) return false;
     if (held.fileHash === undefined || fileBodyHash(raw) !== held.fileHash) {
@@ -555,6 +563,8 @@ function yieldToNewerRoom(docName: string, ydoc: Y.Doc): boolean {
     // The page's own open room, refused by a row an out-of-room write (a scratch doc, an offline create) numbered higher: it
     // takes a new number and saves again.
     void nextRoomEpoch().then((epoch) => roomEpochs.set(ydoc, epoch), () => undefined);
+    // Closing: no later edit saves it, and a drain counts a room with no kept state as saved.
+    if (shuttingDown || closingDocs.has(ydoc)) keepState(docName, ydoc);
     return false;
   }
   supersededRooms.add(ydoc);
@@ -589,7 +599,7 @@ async function refreshRoomEntries(ids: readonly string[]): Promise<void> {
     if (!room || !roomEntries.has(room)) continue;
     try {
       const entry = await storage.getEntry(id);
-      if (entry?.kind === 'doc') roomEntries.set(room, entry);
+      if (entry && (entry.kind === 'doc' || entry.kind === 'table')) roomEntries.set(room, entry);
     } catch {
       // The database is out of reach: the next successful save refreshes it.
     }
@@ -618,17 +628,21 @@ export function closedDuringPause(space: string): Map<string, Y.Doc> {
  * The state a room opening on `docName` resumes: a state kept by a failed last save, or, for a page whose room closed
  * during a pause, that room's own state (taken out of `closed`: the merge reaches the new room by the ordinary reconcile,
  * which forks from the base the old room left, so the new room must descend from it). `fromClosed`: the file is whatever
- * the merge makes of it, and is not read as an outside edit that replaces the text.
+ * the merge makes of it, and is not read as an outside edit that replaces the text. An index update the state still owes
+ * passes to the opening room `ydoc`, whose next save redoes it.
  */
-function takeKeptState(docName: string, space: string): { kept: KeptState | undefined; fromClosed: boolean } {
+function takeKeptState(docName: string, space: string, ydoc: Y.Doc): { kept: KeptState | undefined; fromClosed: boolean } {
   const pause = pausedSpaces.get(space);
   const closed = pause?.closed.get(docName);
   if (pause && closed) {
     pause.closed.delete(docName);
     const known = roomFileHashes.get(closed);
+    if (indexBehind.has(closed)) indexBehind.add(ydoc);
     return { kept: { state: yEngineFor(closed).encodeStateAsUpdate(closed), fileHashes: known ? [known] : [] }, fromClosed: true };
   }
-  return { kept: unstoredStates.get(docName), fromClosed: false };
+  const kept = unstoredStates.get(docName);
+  if (kept?.indexBehind) indexBehind.add(ydoc);
+  return { kept, fromClosed: false };
 }
 
 /** The last save of rooms that closed during a pause, once it is over, for a state a merge has brought up to the merged files. A page opened again meanwhile has its own room. */
@@ -773,6 +787,10 @@ interface KeptState {
    * from outside, and wins on the next open.
    */
   fileHashes: string[];
+  /** The page's file already holds this state (only its snapshot is missing), so dropping it loses no text. */
+  onFile?: boolean;
+  /** The file was written but its index update failed (indexBehind): the room that resumes this state owes it. */
+  indexBehind?: boolean;
 }
 
 /**
@@ -796,10 +814,11 @@ const roomFileHashes = new WeakMap<Y.Doc, string>();
  */
 function keepState(docName: string, ydoc: Y.Doc, ...fileHashes: (string | null | undefined)[]): void {
   const known = roomFileHashes.get(ydoc);
-  const previous = unstoredStates.get(docName)?.fileHashes ?? [];
+  const previous = unstoredStates.get(docName);
   unstoredStates.set(docName, {
     state: yEngineFor(ydoc).encodeStateAsUpdate(ydoc),
-    fileHashes: [...new Set([...previous, known, ...fileHashes].filter((h): h is string => typeof h === 'string'))],
+    indexBehind: previous?.indexBehind || indexBehind.has(ydoc),
+    fileHashes: [...new Set([...(previous?.fileHashes ?? []), known, ...fileHashes].filter((h): h is string => typeof h === 'string'))],
   });
   scheduleKeptRetry();
 }
@@ -852,23 +871,18 @@ async function runKeptRetry(opts: { once?: boolean }): Promise<void> {
   keptRetryRunning = true;
   keptRound += 1;
   try {
-    for (const id of [...unstoredStates.keys()]) {
-      if (docs.has(id) || closingRooms.has(id)) continue;
-      try {
-        // A page deleted or trashed meanwhile has nothing to be saved to: the text goes to the backup, where it can be found.
-        if (!(await storage.getEntry(id))) {
-          await backupGoneKeptState(id);
-          unstoredStates.delete(id);
-          continue;
+    const isActiveActive = cluster.isClusterMode() && cluster.clusterConfig()?.mode === 'active-active';
+    await cluster.runWithoutLeaseGeneration(async () => {
+      for (const id of [...unstoredStates.keys()]) {
+        if (docs.has(id) || closingRooms.has(id)) continue;
+        try {
+          await saveKeptState(id, isActiveActive);
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.error(`[collab] retry ${keptRound} of saving the kept state of ${id} failed:`, err);
         }
-        await ensureDocSeeded(id);
-        const ydoc = docs.get(id);
-        if (ydoc) await closeIdleRoom(id, ydoc);
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.error(`[collab] retry ${keptRound} of saving the kept state of ${id} failed:`, err);
       }
-    }
+    });
   } finally {
     keptRetryRunning = false;
     if (unstoredStates.size === 0) keptRound = 0;
@@ -883,8 +897,33 @@ async function runKeptRetry(opts: { once?: boolean }): Promise<void> {
   }
 }
 
+/** Saves one kept state through a room opened only for it (or moves its text to the backup when the page is gone). Throws when the page cannot be opened. */
+async function saveKeptState(id: string, isActiveActive: boolean): Promise<void> {
+  const inSpace = async (space: string | undefined, fn: () => Promise<void>): Promise<void> => {
+    if (!isActiveActive) return fn();
+    const lease = space ? cluster.clusterRuntime()?.getHeldSpaceLease?.(space) : null;
+    if (!space || !lease) return;
+    await runWithSpaceContext({ kind: 'space', space, term: lease.term, generation: lease.generation }, fn);
+  };
+  // A page deleted or trashed meanwhile has nothing to be saved to: the text goes to the backup, where it can be found.
+  const entry = await storage.getEntry(id);
+  if (!entry) {
+    const space = docSpaces.get(id);
+    await inSpace(space, async () => {
+      await backupGoneKeptState(id, undefined, isActiveActive ? space : undefined);
+      unstoredStates.delete(id);
+    });
+    return;
+  }
+  await inSpace(entry.space, async () => {
+    await ensureDocSeeded(id);
+    const ydoc = docs.get(id);
+    if (ydoc) await closeIdleRoom(id, ydoc);
+  });
+}
+
 /** The text of a kept state whose page is gone goes to page_text_backups (with a log line), not away. Boards and tables have no text to keep. */
-async function backupGoneKeptState(docName: string, room?: Y.Doc): Promise<void> {
+async function backupGoneKeptState(docName: string, room?: Y.Doc, space?: string): Promise<void> {
   const kept = unstoredStates.get(docName);
   if (!kept) return;
   const scratch = new (room ? yEngineFor(room) : Y).Doc();
@@ -897,7 +936,7 @@ async function backupGoneKeptState(docName: string, room?: Y.Doc): Promise<void>
   }
   // eslint-disable-next-line no-console
   console.warn(`[collab] page ${docName} is gone; the text its failed last save kept (${text.length} characters) goes to the backup`);
-  await backupRoomText(docName, 'page deleted while its last save was kept in memory', text);
+  await backupRoomText(docName, 'page deleted while its last save was kept in memory', text, space);
 }
 
 /** The final save and removal of a room opened only for retryKeptStates, like y-websocket's closeConn. A room somebody joined meanwhile stays. */
@@ -942,11 +981,11 @@ export async function persistDoc(docName: string, ydoc: Y.Doc): Promise<boolean>
   try {
     current = await storage.getEntry(docName);
     // What a last save falls back on: the page as the index knows it now (a title edit renames the file).
-    if (current?.kind === 'doc') roomEntries.set(ydoc, current);
+    if (current && (current.kind === 'doc' || current.kind === 'table')) roomEntries.set(ydoc, current);
   } catch (err) {
     if (superseded(docName, ydoc)) return true;
     const opened = roomEntries.get(ydoc);
-    if (opened?.kind === 'doc' && (shuttingDown || closingDocs.has(ydoc))) {
+    if (opened && (shuttingDown || closingDocs.has(ydoc))) {
       // The room is going away for good: write its file from the entry it was opened with, whatever the database says.
       // eslint-disable-next-line no-console
       console.error(`[collab] could not look up page ${docName} for its last save; writing it with the entry the room was opened with:`, err);
@@ -958,8 +997,9 @@ export async function persistDoc(docName: string, ydoc: Y.Doc): Promise<boolean>
       // The file is not written (its path is unknown without the entry). A stored snapshot is enough: the file still
       // holds what the room last wrote, so the next open keeps the snapshot and rewrites it. Failing that, the state is
       // kept in memory, with the hash of the file as the room knew it.
+      // The marker goes along: the row may miss the last file write. Pending stays: that write may have reached the file.
       let stored = false;
-      await storeSnapshot(docName, ydoc).then(
+      await storeSnapshot(docName, ydoc, { marker: roomFileHashes.get(ydoc) }).then(
         () => {
           // Also when a newer room owns the row (not applied): its state descends from this room's, nothing to keep.
           stored = true;
@@ -1004,7 +1044,7 @@ export async function persistDoc(docName: string, ydoc: Y.Doc): Promise<boolean>
   // this branch is the ORIGINAL doc-kind path, unchanged.
   if (isTableEntry(current)) {
     try {
-      return await persistTableDoc(docName, ydoc, current);
+      return await persistTableDoc(docName, ydoc, current, entryHint);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error(`[collab] failed to persist table ${docName}:`, err);
@@ -1014,12 +1054,13 @@ export async function persistDoc(docName: string, ydoc: Y.Doc): Promise<boolean>
   }
   if (isBoardEntry(current)) {
     try {
-      await persistBoardDoc(docName, ydoc, current);
+      return await persistBoardDoc(docName, ydoc, current);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error(`[collab] failed to persist board ${docName}:`, err);
+      keepIfFinalSave(docName, ydoc);
+      return false;
     }
-    return true;
   }
   if (current.kind !== 'doc') return true;
   try {
@@ -1054,9 +1095,10 @@ export async function persistDoc(docName: string, ydoc: Y.Doc): Promise<boolean>
         // Title edited in the H1 (the usual way a new page gets its name): follow
         // with the slug while it is still the auto-derived one — see maybeAutoRenameSlug.
         // Fire-and-forget: it flushes this room, which would wait on this very save.
+        // Suppressed during per-space drain/close so handover never kicks off a new rename.
         const titleAfter = storage.extractH1(newBody);
-        if (titleAfter && titleAfter !== titleBefore) {
-          void maybeAutoRenameSlug(docName, titleBefore, titleAfter, gitSync.authorFor(space));
+        if (titleAfter && titleAfter !== titleBefore && !closingDocs.has(ydoc) && !drainingSpaces.has(space)) {
+          trackAutoRename(space, maybeAutoRenameSlug(docName, titleBefore, titleAfter, gitSync.authorFor(space)));
         }
       },
     });
@@ -1162,13 +1204,14 @@ async function persistInOrder(docName: string, ydoc: Y.Doc, steps: PersistSteps)
     gitSync.noteActivity(steps.space); // starts/resets the ~90s quiet-period auto-commit
     steps.onWritten?.();
   }
-  if (!snapshotStored) {
-    keepState(docName, ydoc, pending);
-    return false;
-  }
   if (markErr) indexBehind.add(ydoc);
   else if (written) indexBehind.delete(ydoc);
-  else if (indexBehind.has(ydoc)) {
+  if (!snapshotStored) {
+    keepState(docName, ydoc, pending);
+    if (!indexBehind.has(ydoc)) unstoredStates.get(docName)!.onFile = true;
+    return false;
+  }
+  if (!markErr && indexBehind.has(ydoc)) {
     // The file already holds this content but its index update failed last time; a retry would otherwise never redo it.
     try {
       await steps.reindex();
@@ -1241,6 +1284,11 @@ export function tableHash(text: string): string | undefined {
   return isTableParseError(parsed) ? undefined : tableDocHash(parsed);
 }
 
+/** A board's marker and pending hash: its embedded scene only, so a new title, icon or order in the file's header is no outside edit. */
+function boardHash(svg: string): string {
+  return fileBodyHash(extractScenePayload(svg) ?? '');
+}
+
 /** tableHash of a file already parsed into `parsed`. */
 export function tableDocHash(parsed: TableDoc): string {
   return fileBodyHash(serializeTableFile(parsed));
@@ -1258,13 +1306,45 @@ const indexBehind = new WeakSet<Y.Doc>();
 /** Rooms in their final save (writeState); with `shuttingDown`, the saves that are never retried. */
 const closingDocs = new WeakSet<Y.Doc>();
 let shuttingDown = false;
+const drainingSpaces = new Set<string>();
+const docSpaces = new Map<string, string>();
+const activeAutoRenames = new Map<string, Set<Promise<void>>>();
+
+function trackAutoRename(space: string, p: Promise<void>): void {
+  let set = activeAutoRenames.get(space);
+  if (!set) {
+    set = new Set();
+    activeAutoRenames.set(space, set);
+  }
+  const tracked = p.catch(() => undefined).finally(() => {
+    set!.delete(tracked);
+    if (set!.size === 0) activeAutoRenames.delete(space);
+  });
+  set.add(tracked);
+}
+
+async function resolveSpaceForPage(pageId: string, spaceHint?: string): Promise<string | undefined> {
+  if (spaceHint) return spaceHint;
+  const ctx = getActiveSpaceContext();
+  if (ctx && ctx.kind !== 'none') return ctx.space;
+  const known = docSpaces.get(pageId);
+  if (known) return known;
+  const row = await queryOne<{ space_slug: string }>('SELECT space_slug FROM pages_index WHERE id = $1', [pageId]);
+  return row?.space_slug;
+}
 
 /** The marker step: the file now holds `pending`, unless a later snapshot step already replaced it. */
-async function markFileWritten(pageId: string, pending: string, epoch: number): Promise<void> {
+async function markFileWritten(pageId: string, pending: string, epoch: number, space?: string): Promise<void> {
+  const resolvedSpace = await resolveSpaceForPage(pageId, space);
+  if (cluster.clusterConfig()?.mode === 'active-active' && !resolvedSpace) {
+    throw new SpaceOwnershipLostError('', `missing space context for ydoc_state update on page "${pageId}"`);
+  }
   // Only the room that owns the row (or an older one's row, which it has taken over) promotes the hash.
-  await query(
-    'UPDATE ydoc_state SET file_body_sha256 = pending_file_sha256, pending_file_sha256 = NULL WHERE page_id = $1 AND pending_file_sha256 = $2 AND room_epoch <= $3',
-    [pageId, pending, epoch],
+  await spaceTx(resolvedSpace ?? '', () =>
+    query(
+      'UPDATE ydoc_state SET file_body_sha256 = pending_file_sha256, pending_file_sha256 = NULL WHERE page_id = $1 AND pending_file_sha256 = $2 AND room_epoch <= $3',
+      [pageId, pending, epoch],
+    ),
   );
 }
 
@@ -1293,17 +1373,23 @@ const BACKUP_RETENTION = '30 days';
  * caller's own operation goes on as it did before backups existed. Empty text
  * is not kept (nothing to lose).
  */
-export async function backupRoomText(pageId: string, reason: string, body: string): Promise<void> {
+export async function backupRoomText(pageId: string, reason: string, body: string, space?: string): Promise<void> {
   if (!body.trim()) return;
   try {
-    await query('INSERT INTO page_text_backups (page_id, reason, body) VALUES ($1, $2, $3)', [pageId, reason, body]);
-    await query(
-      `DELETE FROM page_text_backups
-        WHERE page_id = $1
-          AND (created_at < now() - $2::interval
-               OR id NOT IN (SELECT id FROM page_text_backups WHERE page_id = $1 ORDER BY created_at DESC, id DESC LIMIT $3))`,
-      [pageId, BACKUP_RETENTION, BACKUPS_PER_PAGE],
-    );
+    const resolvedSpace = await resolveSpaceForPage(pageId, space);
+    if (cluster.clusterConfig()?.mode === 'active-active' && !resolvedSpace) {
+      throw new SpaceOwnershipLostError('', `missing space context for page_text_backups write on page "${pageId}"`);
+    }
+    await spaceTx(resolvedSpace ?? '', async () => {
+      await query('INSERT INTO page_text_backups (page_id, reason, body) VALUES ($1, $2, $3)', [pageId, reason, body]);
+      await query(
+        `DELETE FROM page_text_backups
+          WHERE page_id = $1
+            AND (created_at < now() - $2::interval
+                 OR id NOT IN (SELECT id FROM page_text_backups WHERE page_id = $1 ORDER BY created_at DESC, id DESC LIMIT $3))`,
+        [pageId, BACKUP_RETENTION, BACKUPS_PER_PAGE],
+      );
+    });
   } catch (err) {
     // eslint-disable-next-line no-console
     console.error(`[collab] failed to back up the text of page ${pageId} before "${reason}":`, err);
@@ -1342,7 +1428,7 @@ export async function storeSnapshot(pageId: string, ydoc: Y.Doc, hashes?: Snapsh
   const state = yEngineFor(ydoc).encodeStateAsUpdate(ydoc);
   // A doc that is no room (a scratch doc of a reset, a test) writes as the newest.
   const epoch = roomEpochs.get(ydoc) ?? (await nextRoomEpoch());
-  return upsertSnapshotRow(pageId, state, hashes, epoch);
+  return upsertSnapshotRow(pageId, state, hashes, epoch, roomSpaces.get(ydoc) ?? roomEntries.get(ydoc)?.space);
 }
 
 /**
@@ -1370,18 +1456,28 @@ export interface SnapshotHashes {
 }
 
 /** The one upsert every snapshot write goes through — storeSnapshot (a live room's own state) and storeClientSnapshot (a client's, below). */
-async function upsertSnapshotRow(pageId: string, snapshot: Uint8Array, hashes: SnapshotHashes = {}, epoch: number): Promise<boolean> {
+async function upsertSnapshotRow(pageId: string, snapshot: Uint8Array, hashes: SnapshotHashes = {}, epoch: number, space?: string): Promise<boolean> {
   // A fenced pod (or a room of an earlier lease generation) never writes ydoc_state.
-  if (cluster.isClusterMode() && !cluster.getHeldLease()) throw pageSaving();
+  const resolvedSpace = await resolveSpaceForPage(pageId, space);
+  if (cluster.clusterConfig()?.mode === 'active-active') {
+    if (!resolvedSpace) {
+      throw new SpaceOwnershipLostError('', `missing space context for ydoc_state write on page "${pageId}"`);
+    }
+    if (!cluster.getHeldLease(resolvedSpace)) throw pageSaving();
+  } else if (cluster.isClusterMode() && !cluster.getHeldLease(resolvedSpace)) {
+    throw pageSaving();
+  }
   // `false`: a newer room owns the row and the write was not applied (the WHERE of the update).
-  const rows = await query(
-    `INSERT INTO ydoc_state (page_id, snapshot, updated_at, file_body_sha256, pending_file_sha256, room_epoch) VALUES ($1, $2, now(), $3, $5, $7)
-     ON CONFLICT (page_id) DO UPDATE SET snapshot = EXCLUDED.snapshot, updated_at = now(), room_epoch = EXCLUDED.room_epoch,
-       file_body_sha256 = CASE WHEN $4 THEN EXCLUDED.file_body_sha256 ELSE ydoc_state.file_body_sha256 END,
-       pending_file_sha256 = CASE WHEN $6 THEN EXCLUDED.pending_file_sha256 ELSE ydoc_state.pending_file_sha256 END
-     WHERE ydoc_state.room_epoch <= EXCLUDED.room_epoch
-     RETURNING page_id`,
-    [pageId, Buffer.from(snapshot), hashes.marker ?? null, hashes.marker !== undefined, hashes.pending ?? null, hashes.pending !== undefined, epoch],
+  const rows = await spaceTx(resolvedSpace ?? '', () =>
+    query(
+      `INSERT INTO ydoc_state (page_id, snapshot, updated_at, file_body_sha256, pending_file_sha256, room_epoch) VALUES ($1, $2, now(), $3, $5, $7)
+       ON CONFLICT (page_id) DO UPDATE SET snapshot = EXCLUDED.snapshot, updated_at = now(), room_epoch = EXCLUDED.room_epoch,
+         file_body_sha256 = CASE WHEN $4 THEN EXCLUDED.file_body_sha256 ELSE ydoc_state.file_body_sha256 END,
+         pending_file_sha256 = CASE WHEN $6 THEN EXCLUDED.pending_file_sha256 ELSE ydoc_state.pending_file_sha256 END
+       WHERE ydoc_state.room_epoch <= EXCLUDED.room_epoch
+       RETURNING page_id`,
+      [pageId, Buffer.from(snapshot), hashes.marker ?? null, hashes.marker !== undefined, hashes.pending ?? null, hashes.pending !== undefined, epoch],
+    ),
   );
   return rows.length > 0;
 }
@@ -1475,9 +1571,9 @@ export function decodeClientState(kind: PageKind, base64: string): DecodedClient
  * merge as a second copy (the doubling) — a rare, recoverable degradation, and
  * strictly better than failing a create the file already satisfied.
  */
-export async function storeClientSnapshot(pageId: string, snapshot: Uint8Array, docBody?: string): Promise<void> {
+export async function storeClientSnapshot(pageId: string, snapshot: Uint8Array, docBody?: string, space?: string): Promise<void> {
   // createPage writes a blank docBody as the starter file instead: no marker, the first open adopts the starter.
-  await upsertSnapshotRow(pageId, snapshot, docBody?.trim() ? { marker: docHash(docBody), pending: null } : undefined, await nextRoomEpoch());
+  await upsertSnapshotRow(pageId, snapshot, docBody?.trim() ? { marker: docHash(docBody), pending: null } : undefined, await nextRoomEpoch(), space);
 }
 
 // ===========================================================================
@@ -2315,7 +2411,7 @@ export function reconcileTableYDoc(ydoc: Y.Doc, file: TableDoc): void {
 async function readTableFileState(entry: TableEntry): Promise<{ raw?: string; doc?: TableDoc; error?: string }> {
   let raw: string;
   try {
-    raw = await readRepoTextFile(entry.absPath);
+    raw = await spaceFs.readTextFile(entry.absPath);
   } catch (err) {
     return { error: `unreadable file (${String(err)})` };
   }
@@ -2404,7 +2500,7 @@ function tableWriteRefusal(docName: string, ydoc: Y.Doc, doc: TableDoc | undefin
 const GIT_CONFLICT_MARKER_RE = /^(<<<<<<<|>>>>>>>) /m;
 
 /** Table-kind branch of persistDoc: structured Y.Doc -> TableDoc -> storage.writeTableDoc. `false`: retry. */
-async function persistTableDoc(docName: string, ydoc: Y.Doc, entry: TableEntry): Promise<boolean> {
+async function persistTableDoc(docName: string, ydoc: Y.Doc, entry: TableEntry, entryHint?: storage.PageIndexEntry): Promise<boolean> {
   if (superseded(docName, ydoc)) return true;
   const { raw, doc: file } = await readTableFileState(entry);
   if (raw !== undefined && GIT_CONFLICT_MARKER_RE.test(raw)) {
@@ -2435,6 +2531,8 @@ async function persistTableDoc(docName: string, ydoc: Y.Doc, entry: TableEntry):
         (materializeError ? ` (${String(materializeError)})` : '') +
         ' Refusing the write rather than replacing real data with a doc that cannot be trusted.',
     );
+    // A remembered path may hold another table by now: that file is not this room's, but the room's own state still counts.
+    if (entryHint) return storeSnapshotOnly(docName, ydoc);
     return true;
   }
 
@@ -2449,7 +2547,7 @@ async function persistTableDoc(docName: string, ydoc: Y.Doc, entry: TableEntry):
   // even when its serialization didn't.
   // Compared as the whole file would be written (order/icon and the page's own properties included, storage.composeTableFile).
   const serialized = serializeTableFile(doc);
-  const fresh = (await storage.getEntry(docName)) ?? entry;
+  const fresh = (await (entryHint ? storage.getEntry(docName).catch(() => entryHint) : storage.getEntry(docName))) ?? entry;
   const changed = raw === undefined || storage.withTablePageFields(serialized, fresh.explicitOrder, fresh.icon, raw) !== raw;
 
   return persistInOrder(docName, ydoc, {
@@ -2459,7 +2557,7 @@ async function persistTableDoc(docName: string, ydoc: Y.Doc, entry: TableEntry):
     pending: tableHash(serialized) ?? null,
     writeFile: async () => {
       if (!changed) return false;
-      await storage.writeTableDoc(docName, doc);
+      await storage.writeTableDoc(docName, doc, entryHint);
       return true;
     },
     reindex: async () => storage.indexTableDoc(await storage.requireEntry(docName), doc),
@@ -2562,7 +2660,7 @@ function roomTableHash(ydoc: Y.Doc): string | undefined {
  * file wins, by key. Returns true when the stored state is newer than the file.
  */
 async function bindTableState(docName: string, ydoc: Y.Doc, entry: TableEntry): Promise<boolean> {
-  const { kept, fromClosed } = takeKeptState(docName, entry.space);
+  const { kept, fromClosed } = takeKeptState(docName, entry.space, ydoc);
   // A load error fails the open, as for documents: seeding from the file would overwrite a newer stored state.
   const row = kept ? undefined : await loadSnapshotRow(docName);
   const snapshot = kept?.state ?? row?.snapshot;
@@ -2590,7 +2688,8 @@ async function bindTableState(docName: string, ydoc: Y.Doc, entry: TableEntry): 
   const own = !kept && isTableYDocSeeded(ydoc);
   const ownKept = !!kept && (fromClosed || kept.fileHashes.includes(fileHash)) && isTableYDocSeeded(ydoc);
   const ownMarker = own && fileHash === row?.fileBodySha256;
-  const ownPending = own && !ownMarker && fileHash === row?.pendingFileSha256;
+  // Also when the marker matches: a pending hash still in the row means that write's index update is owed.
+  const ownPending = own && fileHash === row?.pendingFileSha256;
   if (ownPending) await promoteOpenedPending(docName, ydoc, fileHash, () => storage.indexTableDoc(entry, parsed));
   if (ownMarker || ownPending || ownKept) {
     if (roomTableHash(ydoc) === fileHash) {
@@ -2598,6 +2697,8 @@ async function bindTableState(docName: string, ydoc: Y.Doc, entry: TableEntry): 
       // Valid keys are never rewritten here: an open tab's Undo still points at them.
       const writes = planRankPreparation(tableRoots(ydoc).rows, []);
       if (writes.length > 0) ydoc.transact(() => applyRankWrites(writes), TABLE_SEED_ORIGIN);
+      // An index update still owed from a kept state must run before adoptOpenedFile clears unstoredStates.
+      if (ownKept && indexBehind.has(ydoc)) return true;
       // A kept state the file already holds is stored now, so it leaves memory.
       if (ownKept || writes.length > 0) await adoptOpenedFile(docName, ydoc, fileHash);
       return false;
@@ -2624,15 +2725,21 @@ async function bindTableState(docName: string, ydoc: Y.Doc, entry: TableEntry): 
 /**
  * The room's own write whose marker step never ran: promoted on open; on failure the writer's first snapshot step promotes it.
  * The save may have been cut by its index update (storage.FileWrittenError), and the room that wrote it is gone, so the
- * index is redone from the file now; on failure the new room's next save redoes it.
+ * index is redone from the file now; on failure the new room's next save redoes it, and the pending hash stays in the row so
+ * that another open does if this room never saves.
  */
 async function promoteOpenedPending(docName: string, ydoc: Y.Doc, fileHash: string, reindex: () => Promise<unknown>): Promise<void> {
   roomFileHashes.set(ydoc, fileHash);
-  await reindex().catch((err) => {
+  try {
+    await reindex();
+  } catch (err) {
     // eslint-disable-next-line no-console
     console.error(`[collab] failed to redo the index of ${docName} on open:`, err);
     indexBehind.add(ydoc);
-  });
+    // The next snapshot step replaces the pending hash: it must record this file as the marker, or the file reads as an outside edit.
+    unmarkedWrites.set(ydoc, fileHash);
+    return;
+  }
   await markFileWritten(docName, fileHash, roomEpochs.get(ydoc) ?? Number.MAX_SAFE_INTEGER).catch((err) => {
     // eslint-disable-next-line no-console
     console.error(`[collab] failed to promote the pending file hash of ${docName} on open:`, err);
@@ -3227,21 +3334,25 @@ function boardSceneFromYDoc(ydoc: Y.Doc): ExcalidrawScene {
   return { type: 'excalidraw', version: 2, source: 'folio-board', elements, appState, files };
 }
 
-/** Board-kind branch of bindState: restore the snapshot, seed a blank room from the file, or reconcile a resumed one against it (file wins, by version). */
+/**
+ * Board-kind branch of bindState: restore the snapshot, seed a blank room from the file, or reconcile a resumed one
+ * against it (file wins, by version). A file that is the room's own write (marker or pending hash) is not reconciled:
+ * board-level fields carry no version, so an older file would win over them. Returns true when the stored state is newer
+ * than the file.
+ */
 async function bindBoardState(docName: string, ydoc: Y.Doc, entry: BoardEntry): Promise<boolean> {
   // A state kept by a closing save that could not store it (persistDoc, page not found) is newer than the stored one.
-  const { kept } = takeKeptState(docName, entry.space);
-  const snapshot = kept?.state ?? await loadSnapshot(docName).catch((err) => {
-    // eslint-disable-next-line no-console
-    console.error(`[collab] failed to load snapshot for board ${docName}:`, err);
-    return undefined;
-  });
+  const { kept, fromClosed } = takeKeptState(docName, entry.space, ydoc);
+  // A load error fails the open, as for documents and tables: seeding from the file would overwrite a newer stored state.
+  const row = kept ? undefined : await loadSnapshotRow(docName);
+  const snapshot = kept?.state ?? row?.snapshot;
   // yEngineFor, not the plain ESM `Y` import — see its doc comment up top.
   if (snapshot) yEngineFor(ydoc).applyUpdate(ydoc, snapshot);
 
   let scene: ExcalidrawScene | undefined;
+  let svg: string | undefined;
   try {
-    const svg = await storage.readBoardSvg(docName);
+    svg = await storage.readBoardSvg(docName);
     const payload = extractScenePayload(svg);
     if (payload) scene = decodeScenePayload(payload);
   } catch (err) {
@@ -3258,11 +3369,24 @@ async function bindBoardState(docName: string, ydoc: Y.Doc, entry: BoardEntry): 
     if (!scene) return false;
     const seededScene = scene;
     ydoc.transact(() => seedBoardYDoc(roots, seededScene), BOARD_SEED_ORIGIN);
-    await storeSnapshot(docName, ydoc).catch((err) => {
-      // eslint-disable-next-line no-console
-      console.error(`[collab] failed to store initial snapshot for board ${docName}:`, err);
-    });
+    await adoptOpenedFile(docName, ydoc, boardHash(svg!));
     return false;
+  }
+
+  const fileHash = svg === undefined ? undefined : boardHash(svg);
+  if (svg !== undefined && fileHash !== undefined) {
+    const ownKept = !!kept && (fromClosed || kept.fileHashes.includes(fileHash));
+    const ownMarker = !kept && fileHash === row?.fileBodySha256;
+    // Also when the marker matches: a pending hash still in the row means that write's index update is owed.
+    const ownPending = !kept && fileHash === row?.pendingFileSha256;
+    if (ownPending) await promoteOpenedPending(docName, ydoc, fileHash, () => storage.indexBoardWrite(entry));
+    if (ownMarker || ownPending || ownKept) {
+      roomFileHashes.set(ydoc, fileHash);
+      if (boardSceneHasFileContent(boardSceneFromYDoc(ydoc), svg)) return !!kept;
+      // eslint-disable-next-line no-console
+      console.warn(`[collab] board ${docName}: stored room state is newer than its file; keeping it and rewriting the file`);
+      return true;
+    }
   }
 
   // Resumed from a stored snapshot: the file may have moved on independently
@@ -3272,6 +3396,7 @@ async function bindBoardState(docName: string, ydoc: Y.Doc, entry: BoardEntry): 
   if (scene) {
     const reconciledScene = scene;
     ydoc.transact(() => reconcileBoardYDoc(roots, reconciledScene), BOARD_SEED_ORIGIN);
+    await adoptOpenedFile(docName, ydoc, fileHash!);
   }
   // The kept state is written out as soon as the writer exists.
   return !!kept;
@@ -3332,7 +3457,7 @@ function boardSceneHasFileContent(scene: ExcalidrawScene, svg: string): boolean 
  * Board-kind branch of persistDoc: collect the scene from the room (including
  * tombstones, in z-order: boardOrder.ts) -> renderSceneSvg -> storage.writeBoardSvg
  * (its blank-overwrite guard stays fully active — never `force`) ->
- * storeSnapshot -> gitSync.noteActivity.
+ * gitSync.noteActivity -> storeSnapshot.
  *
  * Round-8 seatbelt, board-shaped: exactly the doc branch's OWN rule (refuse
  * only when the write would SHRINK on-disk content AND this process never
@@ -3343,9 +3468,12 @@ function boardSceneHasFileContent(scene: ExcalidrawScene, svg: string): boolean 
  * write that would LOSE live elements from an unconfirmed room is refused —
  * the exact signature of the cold-doc race (an edit landing before bindState
  * could restore the real content).
+ *
+ * A refused scene is dropped and answers `true`; a write that failed (full disk, lost ownership, database) keeps the
+ * room state in ydoc_state, else in memory, and answers `false`: retry.
  */
-async function persistBoardDoc(docName: string, ydoc: Y.Doc, entry: BoardEntry): Promise<void> {
-  if (superseded(docName, ydoc)) return;
+async function persistBoardDoc(docName: string, ydoc: Y.Doc, entry: BoardEntry): Promise<boolean> {
+  if (superseded(docName, ydoc)) return true;
   // The same rule as for documents and tables (persistInOrder): while a reset or a sync merge rewrites the files of the
   // space, an open room waits and a closing room stores only its snapshot. Otherwise its old scene lands on the new
   // file, and resetStoredBoardAfterReset then takes it for the file from Git.
@@ -3353,22 +3481,10 @@ async function persistBoardDoc(docName: string, ydoc: Y.Doc, entry: BoardEntry):
   if (pause) {
     if (!(shuttingDown || closingDocs.has(ydoc))) {
       pause.refused.add(docName);
-      return;
+      return true;
     }
     if (pause.resume) pause.closed.set(docName, ydoc);
-    try {
-      if (!(await storeSnapshot(docName, ydoc))) {
-        yieldToNewerRoom(docName, ydoc);
-        return;
-      }
-      if (!superseded(docName, ydoc)) unstoredStates.delete(docName);
-    } catch (err) {
-      if (superseded(docName, ydoc)) return;
-      // eslint-disable-next-line no-console
-      console.error(`[collab] failed to store the snapshot of board ${docName}, closing during a pause; keeping its state in memory:`, err);
-      keepState(docName, ydoc);
-    }
-    return;
+    return storeBoardSnapshotOnly(docName, ydoc, 'closing during a pause');
   }
   const scene = boardSceneFromYDoc(ydoc);
   const newLiveCount = scene.elements.filter((e) => !e.isDeleted).length;
@@ -3383,7 +3499,7 @@ async function persistBoardDoc(docName: string, ydoc: Y.Doc, entry: BoardEntry):
           'restore the real content) — refusing the write to avoid clobbering real data.',
       );
       dropRefusedKeptState(docName);
-      return;
+      return true;
     }
   }
   const onDisk = await storage.readBoardSvg(docName).catch(() => '');
@@ -3391,38 +3507,81 @@ async function persistBoardDoc(docName: string, ydoc: Y.Doc, entry: BoardEntry):
     // eslint-disable-next-line no-console
     console.error(`[collab] refusing to persist board ${docName}: its file has unresolved git conflict markers.`);
     dropRefusedKeptState(docName);
-    return;
+    return true;
   }
+  // The file this save confirms or replaces: whatever happens next, a reopen that finds it again keeps the room's state.
+  if (onDisk) roomFileHashes.set(ydoc, boardHash(onDisk));
   if (boardSceneHasFileContent(scene, onDisk)) {
     // Nothing to write: the file already says what the room says. This is what
     // keeps the file byte-for-byte the one Git holds after "Take the version
     // from Git" (resetBoardYDoc raised the room's version counters above the
     // file's) until somebody really edits the board. The snapshot still follows
     // the room, so a reopened room starts from the same versions.
-    if (superseded(docName, ydoc)) return;
-    if (!(await storeSnapshot(docName, ydoc))) {
-      yieldToNewerRoom(docName, ydoc);
-      return;
+    if (superseded(docName, ydoc)) return true;
+    if (indexBehind.has(ydoc)) {
+      try {
+        await storage.indexBoardWrite(entry);
+        indexBehind.delete(ydoc);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error(`[collab] failed to redo the index of board ${docName}; retrying:`, err);
+        await storeBoardSnapshotOnly(docName, ydoc, 'whose index is behind its file', roomFileHashes.get(ydoc));
+        return false;
+      }
     }
+    if (!(await storeSnapshot(docName, ydoc, { marker: roomFileHashes.get(ydoc), pending: null }))) return yieldToNewerRoom(docName, ydoc);
     unstoredStates.delete(docName);
-    return;
+    return true;
   }
-  if (superseded(docName, ydoc)) return;
+  if (superseded(docName, ydoc)) return true;
   const svg = renderSceneSvg(scene);
   try {
     await storage.writeRoomBoardSvg(docName, svg);
   } catch (err) {
+    if (err instanceof storage.FileWrittenError) {
+      // eslint-disable-next-line no-console
+      console.error(`[collab] wrote board ${docName} but could not record it; retrying:`, err);
+      gitSync.noteActivity(entry.space);
+      roomFileHashes.set(ydoc, boardHash(svg));
+      indexBehind.add(ydoc);
+      // Pending until the index is redone: by this room's next save, or by the next open (bindBoardState).
+      await storeBoardSnapshotOnly(docName, ydoc, 'whose index is behind its file', boardHash(svg));
+      return false;
+    }
+    if (!(err instanceof HttpError && err.status < 500)) {
+      // eslint-disable-next-line no-console
+      console.error(`[collab] failed to write board ${docName} to its file; keeping the room state and retrying:`, err);
+      // Pending: the write may have failed after its rename, and then the file already holds this scene.
+      await storeBoardSnapshotOnly(docName, ydoc, 'whose file could not be written', boardHash(svg));
+      return false;
+    }
     // eslint-disable-next-line no-console
-    console.error(`[collab] board ${docName} write refused:`, err instanceof Error ? err.message : err);
+    console.error(`[collab] board ${docName} write refused:`, err.message);
     dropRefusedKeptState(docName);
-    return;
+    return true;
   }
-  if (!(await storeSnapshot(docName, ydoc))) {
-    yieldToNewerRoom(docName, ydoc);
-    return;
-  }
-  unstoredStates.delete(docName);
+  // Before the snapshot step: a retry finds the file already written and would not report it.
   gitSync.noteActivity(entry.space);
+  roomFileHashes.set(ydoc, boardHash(svg));
+  indexBehind.delete(ydoc);
+  if (!(await storeSnapshot(docName, ydoc, { marker: roomFileHashes.get(ydoc), pending: null }))) return yieldToNewerRoom(docName, ydoc);
+  unstoredStates.delete(docName);
+  return true;
+}
+
+/** Stores a board room whose file is not written now, else keeps its state in memory. `false`: neither ydoc_state nor a newer room has it. */
+async function storeBoardSnapshotOnly(docName: string, ydoc: Y.Doc, why: string, pending?: string): Promise<boolean> {
+  try {
+    if (!(await storeSnapshot(docName, ydoc, { marker: roomFileHashes.get(ydoc), pending }))) return yieldToNewerRoom(docName, ydoc);
+    if (!superseded(docName, ydoc)) unstoredStates.delete(docName);
+    return true;
+  } catch (err) {
+    if (superseded(docName, ydoc)) return true;
+    // eslint-disable-next-line no-console
+    console.error(`[collab] failed to store the snapshot of board ${docName}, ${why}; keeping its state in memory:`, err);
+    keepState(docName, ydoc, pending);
+    return false;
+  }
 }
 
 /**
@@ -3542,7 +3701,7 @@ async function bindStateInner(docName: string, ydoc: Y.Doc): Promise<void> {
   // Capture the fence and lease generations BEFORE the first await: a fence mid-open drops this room instead of
   // registering a writer or adopting a snapshot under a later lease generation (spec §5.3).
   const startFenceGen = collabFenceGeneration;
-  const leaseGeneration = cluster.getHeldLease()?.generation;
+  const leaseGeneration = cluster.getHeldPodLease()?.generation;
   if (cluster.isClusterMode() && leaseGeneration === undefined) throw pageSaving();
   const checkNotFenced = () => {
     if (startFenceGen !== collabFenceGeneration) throw pageSaving();
@@ -3558,6 +3717,12 @@ async function bindStateInner(docName: string, ydoc: Y.Doc): Promise<void> {
     checkNotFenced();
     const entry = await storage.getEntry(docName);
     checkNotFenced();
+    const spaceLease = entry && cluster.isClusterMode() ? cluster.getHeldLease(entry.space) : null;
+    if (entry) {
+      roomSpaces.set(ydoc, entry.space);
+      if (cluster.isClusterMode() && !spaceLease) throw pageSaving();
+    }
+    const runBindBody = async (): Promise<void> => {
     const ytext = ydoc.getText('content');
     let snapshotAheadOfFile = false;
 
@@ -3565,6 +3730,7 @@ async function bindStateInner(docName: string, ydoc: Y.Doc): Promise<void> {
       // Round 26 table branch. Same three guarantees as the doc branch below —
       // awaited seeding, snapshot-first restore, file-wins reconciliation — but
       // over the structured Y.Doc, and reconciling BY KEY (spec §6 rule 4).
+      roomEntries.set(ydoc, entry);
       snapshotAheadOfFile = await bindTableState(docName, ydoc, entry);
       checkNotFenced();
     } else if (isBoardEntry(entry)) {
@@ -3573,7 +3739,7 @@ async function bindStateInner(docName: string, ydoc: Y.Doc): Promise<void> {
       checkNotFenced();
     } else if (entry && entry.kind === 'doc') {
       roomEntries.set(ydoc, entry);
-      const { kept, fromClosed } = takeKeptState(docName, entry.space);
+      const { kept, fromClosed } = takeKeptState(docName, entry.space, ydoc);
       // A load error fails the open (ensureDocSeeded drops the room): seeding from the file would overwrite a newer stored state.
       const row = kept ? undefined : await loadSnapshotRow(docName);
       checkNotFenced();
@@ -3615,17 +3781,20 @@ async function bindStateInner(docName: string, ydoc: Y.Doc): Promise<void> {
           // equal to its text is adopted below, without a replace.
           const ownKept = !!kept && (fromClosed || kept.fileHashes.includes(fileHash));
           const ownMarker = !kept && fileHash === row?.fileBodySha256;
-          const ownPending = !kept && !ownMarker && fileHash === row?.pendingFileSha256;
+          // Also when the marker matches: a pending hash still in the row means that write's index update is owed.
+          const ownPending = !kept && fileHash === row?.pendingFileSha256;
           if (ownPending) await promoteOpenedPending(docName, ydoc, fileHash, () => storage.patchEntryContent(entry, fileBody));
-          if (ownKept && !fileMoved) {
+          if (ownKept && !fileMoved && !indexBehind.has(ydoc)) {
             // The file already holds the kept text: store it now, so the state leaves memory.
             await adoptOpenedFile(docName, ydoc, fileHash);
           } else if (ownMarker || ownPending || ownKept) {
-            if (fileMoved) {
+            if (fileMoved || (ownKept && indexBehind.has(ydoc))) {
               // The snapshot is newer than the file (the file still holds exactly what
-              // this room last wrote): keep it, and write it out as soon as the writer exists.
-              // eslint-disable-next-line no-console
-              console.warn(`[collab] ${docName}: stored room state is newer than its file; keeping it and rewriting the file`);
+              // this room last wrote), or its index update is still owed: schedule a save.
+              if (fileMoved) {
+                // eslint-disable-next-line no-console
+                console.warn(`[collab] ${docName}: stored room state is newer than its file; keeping it and rewriting the file`);
+              }
               snapshotAheadOfFile = true;
             }
           } else {
@@ -3678,7 +3847,10 @@ async function bindStateInner(docName: string, ydoc: Y.Doc): Promise<void> {
       }
       retryTimer = undefined;
       if (startFenceGen !== collabFenceGeneration) return;
-      const ok = await cluster.withLeaseGeneration(leaseGeneration, () => persistDoc(docName, ydoc));
+      const runPersist = () => cluster.withLeaseGeneration(leaseGeneration, () => persistDoc(docName, ydoc));
+      const ok = await (entry && spaceLease && cluster.clusterConfig()?.mode === 'active-active'
+        ? runWithSpaceContext({ kind: 'space', space: entry.space, term: spaceLease.term, generation: spaceLease.generation }, runPersist)
+        : runPersist());
       if (ok) {
         failures = 0;
         return;
@@ -3705,9 +3877,21 @@ async function bindStateInner(docName: string, ydoc: Y.Doc): Promise<void> {
     }, WRITE_DEBOUNCE_MS);
     writers.set(docName, writer);
     roomWriters.set(ydoc, writer);
-    if (entry) writerSpaces.set(writer, entry.space);
+    if (entry) {
+      writerSpaces.set(writer, entry.space);
+      docSpaces.set(docName, entry.space);
+    }
     ydoc.on('update', () => writer.schedule());
     if (snapshotAheadOfFile) writer.schedule();
+    };
+    if (entry && cluster.clusterConfig()?.mode === 'active-active' && spaceLease && !getActiveSpaceContext()) {
+      await runWithSpaceContext(
+        { kind: 'space', space: entry.space, term: spaceLease.term, generation: spaceLease.generation },
+        runBindBody,
+      );
+    } else {
+      await runBindBody();
+    }
   });
 }
 
@@ -3769,8 +3953,14 @@ let pruningTimer: ReturnType<typeof setInterval> | undefined;
  */
 export function startBackupPruning(): void {
   if (pruningTimer) return;
-  void pruneTextBackups();
-  pruningTimer = setInterval(() => void pruneTextBackups(), 24 * 60 * 60 * 1000).unref();
+  const tick = (): void => {
+    void runWithSingleRunnerLock('backup-pruning', () => pruneTextBackups()).catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error('[collab] backup pruning lock failed:', err);
+    });
+  };
+  tick();
+  pruningTimer = setInterval(tick, 24 * 60 * 60 * 1000).unref();
 }
 
 /** Idempotent. */
@@ -3863,6 +4053,173 @@ function clearRoomMaps(): void {
   closingRooms.clear();
   closingRoomDocs.clear();
   pausedSpaces.clear();
+  docSpaces.clear();
+}
+
+async function resolveDocSpace(docName: string, ydoc?: Y.Doc): Promise<string | undefined> {
+  const cached = docSpaces.get(docName) ?? (ydoc ? roomEntries.get(ydoc)?.space : undefined);
+  if (cached) return cached;
+  const writer = writers.get(docName);
+  const byWriter = writer ? writerSpaces.get(writer) : undefined;
+  if (byWriter) return byWriter;
+  const entry = await storage.getEntry(docName).catch(() => undefined);
+  if (entry) docSpaces.set(docName, entry.space);
+  return entry?.space;
+}
+
+async function boundedWait(promise: Promise<unknown>, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([promise.catch(() => undefined), timedOut]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Per-space graceful drain: stops inbound edits on rooms of `space`,
+ * marks rooms closing, awaits seeding & in-flight persists, closes sockets with 1012,
+ * persists each dirty seeded room without triggering auto slug renames, awaits any
+ * already-started slug renames, and evicts `space` from room maps.
+ * Throws when a room reached neither its file nor ydoc_state within `timeoutMs`: its state
+ * stays in unstoredStates, so the caller must keep the space and drain it again.
+ */
+export async function flushSpace(space: string, timeoutMs = 15_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  const remainingMs = () => Math.max(0, deadline - performance.now());
+  const fenceGeneration = collabFenceGeneration;
+  const isActiveActive = cluster.clusterConfig()?.mode === 'active-active';
+  drainingSpaces.add(space);
+  try {
+    const collectSpaceDocNames = async (): Promise<Set<string>> => {
+      const candidates = new Set<string>([
+        ...docs.keys(),
+        ...writers.keys(),
+        ...seededDocs.keys(),
+        ...seedingPromises.keys(),
+        ...closingRooms.keys(),
+        ...closingRoomDocs.keys(),
+        ...unstoredStates.keys(),
+        ...unmergedRooms.keys(),
+        ...closedHolds.keys(),
+      ]);
+      const matched = new Set<string>();
+      for (const docName of candidates) {
+        const ydoc = docs.get(docName) ?? seededDocs.get(docName) ?? closingRoomDocs.get(docName);
+        if ((await resolveDocSpace(docName, ydoc)) === space) matched.add(docName);
+      }
+      return matched;
+    };
+
+    const stopAndMarkClosing = (names: Iterable<string>): void => {
+      for (const docName of names) {
+        const ydoc = docs.get(docName);
+        if (!ydoc) continue;
+        const conns = (ydoc as unknown as { conns?: Map<{ removeAllListeners(event: 'message'): void }, unknown> }).conns;
+        for (const conn of conns?.keys() ?? []) conn.removeAllListeners('message');
+        closingDocs.add(ydoc);
+      }
+    };
+
+    const initialNames = await collectSpaceDocNames();
+    stopAndMarkClosing(initialNames);
+
+    // Await any in-flight seeds for this space before closing & flushing.
+    const seeds = [...initialNames].map((n) => seedingPromises.get(n)).filter((p): p is Promise<void> => Boolean(p));
+    if (seeds.length > 0) await boundedWait(Promise.allSettled(seeds), remainingMs());
+
+    const names = await collectSpaceDocNames();
+    stopAndMarkClosing(names);
+
+    // Close WebSockets with 1012 (detached first so y-websocket's close hook does not re-enter writeState).
+    for (const docName of names) {
+      const ydoc = docs.get(docName);
+      if (ydoc) detachAndClose(ydoc, false);
+    }
+
+    // Save every room, and every state an earlier close could only keep in memory, until each one is durable or the budget ends.
+    const saveRoom = async (docName: string): Promise<void> => {
+      if (!closedHolds.has(docName)) await closingRooms.get(docName);
+      const writer = writers.get(docName);
+      if (writer) {
+        writer.cancel();
+        await writer.settle().catch(() => undefined);
+      }
+      const ydoc = docs.get(docName);
+      if (ydoc && isRoomSeeded(docName, ydoc)) await persistDoc(docName, ydoc);
+      else if (unstoredStates.has(docName)) await saveKeptState(docName, isActiveActive);
+    };
+    const unsaved = new Set(names);
+    for (let delayMs = 100; ; delayMs = Math.min(delayMs * 2, 2_000)) {
+      const saves = [...unsaved].map((docName) =>
+        saveRoom(docName).then(
+          () => {
+            const kept = unstoredStates.get(docName);
+            if (!kept || kept.onFile) unsaved.delete(docName);
+          },
+          (err: unknown) => {
+            // eslint-disable-next-line no-console
+            console.error(`[collab] drain persist failed for ${docName}:`, err);
+          },
+        ),
+      );
+      await boundedWait(Promise.all(saves), remainingMs());
+      if (unsaved.size === 0 || collabFenceGeneration !== fenceGeneration || remainingMs() <= delayMs) break;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+
+    // Await any already-closing rooms and already-started auto slug renames for this space.
+    const closingWait = [...names].map((n) => closingRooms.get(n)).filter((p): p is Promise<void> => Boolean(p));
+    const renamesWait = [...(activeAutoRenames.get(space) ?? [])];
+    const tail = [...closingWait, ...renamesWait];
+    if (tail.length > 0) await boundedWait(Promise.allSettled(tail), remainingMs());
+
+    // The fence dropped every room already; what is open now belongs to a later ownership.
+    if (collabFenceGeneration !== fenceGeneration) return;
+
+    // Evict every room and map entry belonging to `space`. The state of an unsaved one stays in memory for the next attempt.
+    for (const docName of names) {
+      const ydoc = docs.get(docName);
+      const unsavedRoom = unsaved.has(docName) ? (ydoc ?? closingRoomDocs.get(docName)) : undefined;
+      if (unsavedRoom) keepIfFinalSave(docName, unsavedRoom);
+      if (ydoc) {
+        supersededRooms.add(ydoc);
+        detachAndClose(ydoc, true);
+        docs.delete(docName);
+        ydoc.destroy();
+      }
+      const closingDoc = closingRoomDocs.get(docName);
+      if (closingDoc) supersededRooms.add(closingDoc);
+      writers.get(docName)?.cancel();
+      writers.delete(docName);
+      seededDocs.delete(docName);
+      seedingPromises.delete(docName);
+      closingRooms.delete(docName);
+      closingRoomDocs.delete(docName);
+      const stillKept = unsaved.has(docName) && unstoredStates.has(docName);
+      if (!stillKept) unstoredStates.delete(docName);
+      unmergedRooms.delete(docName);
+      const hold = closedHolds.get(docName);
+      if (hold) {
+        hold.resolve();
+        closedHolds.delete(docName);
+      }
+      if (stillKept) docSpaces.set(docName, space);
+      else docSpaces.delete(docName);
+    }
+    pausedSpaces.delete(space);
+    const lost = [...unsaved].filter((docName) => unstoredStates.has(docName));
+    if (lost.length > 0) {
+      throw new HttpError(503, `${lost.length} page(s) of space "${space}" could not be saved; their latest state is kept in memory, try again`);
+    }
+  } finally {
+    drainingSpaces.delete(space);
+  }
 }
 
 /** Open rooms right now (tests, probes). */
@@ -3967,13 +4324,16 @@ async function resetStoredBoardAfterReset(id: string): Promise<void> {
     if (!isBoardEntry(await storage.getEntry(id))) return;
     const snapshot = await loadSnapshot(id);
     if (!snapshot) return;
-    const scene = await readBoardFileScene(id);
-    if (!scene) return;
+    const svg = await storage.readBoardSvg(id);
+    const payload = extractScenePayload(svg);
+    if (!payload) return;
+    const scene = decodeScenePayload(payload);
     const scratch = new Y.Doc();
     try {
       yEngineFor(scratch).applyUpdate(scratch, snapshot);
       scratch.transact(() => resetBoardYDoc(boardRoots(scratch), scene), BOARD_SEED_ORIGIN);
-      await storeSnapshot(id, scratch);
+      // The reset file is the one this state goes with: with the old marker, the discarded file coming back would count as the room's own.
+      await storeSnapshot(id, scratch, { marker: boardHash(svg), pending: null });
     } finally {
       scratch.destroy();
     }
@@ -4833,104 +5193,363 @@ function rejectUpgrade(socket: { write: (chunk: string) => void; destroy: () => 
   socket.destroy();
 }
 
+// ---------------------------------------------------------------------------
+// Upgrade authorization, owner acceptance & active-active WS relay
+// ---------------------------------------------------------------------------
+
+type CollabUpgradeAuthResult =
+  | {
+      ok: true;
+      entry: storage.PageIndexEntry;
+      user: Awaited<ReturnType<typeof session.userForToken>>;
+      credentials: CollabCredentials;
+      access: CollabAccess;
+      /** accessMark() from before anything about access was read. */
+      mark: number;
+      /** A table tab from before `$rank` would write rows the order cannot see: it stays connected, read-only, until reloaded. */
+      staleTableClient: boolean;
+    }
+  | { ok: false; status: number; statusText: string };
+
+/**
+ * Full /collab/<pageId> authorization check (collabAccess.ts resolveCollabAccess).
+ * Runs BEFORE space owner lookup or claim on the front pod, AND is
+ * re-executed on the space owner (both local and relayed) before accepting the WebSocket.
+ */
+async function authorizeCollabUpgrade(req: IncomingMessage, url: URL, docName: string): Promise<CollabUpgradeAuthResult> {
+  // Raw upgrade request: never passes through Fastify/@fastify/cookie, so the session cookie is
+  // parsed by hand here (session.upgradeSessionToken). Cookie-only: PATs never open Y.Doc rooms.
+  const cookieToken = session.upgradeSessionToken(req);
+  // Before anything about access is read: a change from here on is judged again once the socket is open.
+  const mark = accessMark();
+  const user = await session.userForToken(cookieToken);
+  // An unknown page and one the caller may not open answer alike, so the room name is no existence probe.
+  const denied = (): CollabUpgradeAuthResult => ({
+    ok: false,
+    status: user ? 404 : 401,
+    statusText: user ? 'Not Found' : 'Unauthorized',
+  });
+
+  // 'dir:' ids are synthetic folder nodes, never a room.
+  const entry = docName.startsWith('dir:') ? undefined : await storage.getEntry(docName);
+  if (!entry) return denied();
+
+  const credentials: CollabCredentials = {
+    sessionToken: cookieToken,
+    shareToken: url.searchParams.get('share'),
+    expectedOwner: url.searchParams.get('offlineOwner'),
+  };
+  const access = await resolveCollabAccess(user, credentials, entry);
+  if (!access) return denied();
+
+  // Checked only once access is established so the kind of an inaccessible page is never revealed.
+  if (entry.kind === 'pdf' || entry.kind === 'office' || entry.kind === 'canvas' || entry.kind === 'base' || entry.kind === 'artifact') {
+    return { ok: false, status: 400, statusText: 'Bad Request' };
+  }
+
+  const staleTableClient = entry.kind === 'table' && url.searchParams.get('tableOrder') !== 'rank';
+  return { ok: true, entry, user, credentials, access, mark, staleTableClient };
+}
+
+const sharedCollabWss = new WS.WebSocketServer({ noServer: true });
+
+async function acceptCollabOnOwner(opts: {
+  wss: WS.WebSocketServer;
+  req: IncomingMessage;
+  socket: Duplex;
+  head: Buffer;
+  docName: string;
+  auth: Extract<CollabUpgradeAuthResult, { ok: true }>;
+  spaceLease: OwnedSpaceLeaseInfo | null;
+  stillAdmitted: () => boolean;
+  reject: (status: number, statusText: string) => void;
+}): Promise<void> {
+  const { wss, req, socket, head, docName, auth, spaceLease, stillAdmitted, reject } = opts;
+  if (!stillAdmitted()) {
+    reject(503, 'Service Unavailable');
+    return;
+  }
+
+  if (session.roleAtLeast(auth.access.role, 'editor') && !auth.staleTableClient) {
+    gitSync.recordEditor(auth.entry.space, auth.access.guestIdentity ?? { name: auth.user!.name, email: auth.user!.email });
+  }
+
+  try {
+    if (cluster.clusterConfig()?.mode === 'active-active' && spaceLease) {
+      await runWithSpaceContext(
+        { kind: 'space', space: auth.entry.space, term: spaceLease.term, generation: spaceLease.generation },
+        () => ensureDocSeeded(docName),
+      );
+    } else {
+      await ensureDocSeeded(docName);
+    }
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error(`[collab] failed to seed doc ${docName} before accepting a connection:`, err);
+    reject(500, 'Internal Server Error');
+    return;
+  }
+
+  if (!stillAdmitted()) {
+    reject(503, 'Service Unavailable');
+    return;
+  }
+
+  wss.handleUpgrade(req, socket, head, (conn) => {
+    // Only a socket the SESSION opened (not a share link / public visit) is closed when the session is revoked or the account deactivated.
+    if (auth.access.via === 'session' && auth.user && auth.credentials.sessionToken) {
+      trackConnection(auth.user.id, auth.credentials.sessionToken, conn);
+    }
+    // Anonymous visitor of a public site: read-only AND silent.
+    if (auth.access.via === 'public') makeSilentViewer(conn);
+    else if (auth.access.role === 'viewer' || auth.staleTableClient) makeReadOnly(conn);
+    setupWSConnection(conn, req, { docName });
+    // After setupWSConnection, so our listener runs alongside its own.
+    (conn as MinimalEmitter).on('message', (...args: unknown[]) => {
+      const raw = args[0] as ArrayBuffer | Uint8Array;
+      if (isSyncStep1Frame(raw)) replyWithOwnStateVector(conn, docName);
+    });
+    // Local and relayed sockets alike end on the owner pod, so its own LISTEN connection (treeSignal.ts) covers both.
+    trackCollabSocket({ socket: conn, credentials: auth.credentials, entry: auth.entry, granted: auth.access }, auth.mark);
+  });
+}
+
+function safeDecodeCollabDocName(pathname: string): string | null {
+  try {
+    const decoded = decodeURIComponent(pathname.replace(/^\/collab\/?/, ''));
+    return decoded || null;
+  } catch {
+    return null;
+  }
+}
+
+export interface InternalCollabUpgradeOptions {
+  /** Returns `{ term, generation }` iff this pod owns `space` in `'owned'` state (not draining). */
+  getOwnedSpaceLease?: (space: string) => OwnedSpaceLeaseInfo | null;
+  enterInFlight?: (space: string) => boolean;
+  leaveInFlight?: (space: string) => void;
+}
+
+/**
+ * Handles a relayed `/collab/<pageId>` WebSocket upgrade on the internal mTLS listener (`createInternalServer`).
+ * Returns `421 Misdirected Request` if the pod is not serving or the space is not owned locally (incl. draining),
+ * re-verifies full authorization (session, share, or anonymous `isPublicPage`), attaches `makeSilentViewer` for
+ * public visitors, and registers the socket with collabAccess.ts, which judges it again when access changes.
+ */
+export async function handleInternalCollabUpgrade(
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  _meta: VerifiedInternalMeta,
+  opts: InternalCollabUpgradeOptions = {},
+): Promise<void> {
+  const url = new URL(req.url ?? '/', 'http://internal');
+  if (!url.pathname.startsWith('/collab')) {
+    writeUpgradeRejection(socket, 404, 'Not Found');
+    return;
+  }
+  const docName = safeDecodeCollabDocName(url.pathname);
+  if (!docName) {
+    writeUpgradeRejection(socket, 400, 'Bad Request');
+    return;
+  }
+
+  // Reject relayed upgrades when pod is draining/outdated/fenced.
+  if (!cluster.acceptsTraffic()) {
+    writeUpgradeRejection(socket, 421, 'Misdirected Request');
+    return;
+  }
+
+  type ActiveActiveRuntimeLike = {
+    getOwnedSpace?: (space: string) => { state: string; term: bigint; generation: number } | undefined;
+    enterInFlight?: (space: string) => boolean;
+    leaveInFlight?: (space: string) => void;
+  };
+  const rt = cluster.clusterRuntime() as ActiveActiveRuntimeLike | null;
+
+  const getLease = (space: string): OwnedSpaceLeaseInfo | null => {
+    if (!cluster.acceptsTraffic()) return null;
+    if (opts.getOwnedSpaceLease) return opts.getOwnedSpaceLease(space);
+    if (rt?.getOwnedSpace) {
+      const owned = rt.getOwnedSpace(space);
+      if (!owned || owned.state !== 'owned') return null;
+      return { term: owned.term, generation: owned.generation };
+    }
+    const held = cluster.getHeldLease(space);
+    return held ? { term: held.term, generation: held.generation } : null;
+  };
+
+  // Resolve space ownership first so misdirected upgrades fail fast with 421.
+  const preEntry = docName.startsWith('dir:') ? undefined : await storage.getEntry(docName);
+  if (preEntry && !getLease(preEntry.space)) {
+    writeUpgradeRejection(socket, 421, 'Misdirected Request');
+    return;
+  }
+
+  const auth = await authorizeCollabUpgrade(req, url, docName);
+  if (!auth.ok) {
+    writeUpgradeRejection(socket, auth.status, auth.statusText);
+    return;
+  }
+
+  const lease = getLease(auth.entry.space);
+  if (!lease) {
+    writeUpgradeRejection(socket, 421, 'Misdirected Request');
+    return;
+  }
+
+  const enterFn = opts.enterInFlight ?? (rt?.enterInFlight ? (s: string) => rt.enterInFlight!(s) : undefined);
+  const leaveFn = opts.leaveInFlight ?? (rt?.leaveInFlight ? (s: string) => rt.leaveInFlight!(s) : undefined);
+  if (enterFn && !enterFn(auth.entry.space)) {
+    writeUpgradeRejection(socket, 421, 'Misdirected Request');
+    return;
+  }
+
+  try {
+    await acceptCollabOnOwner({
+      wss: sharedCollabWss,
+      req,
+      socket,
+      head,
+      docName,
+      auth,
+      spaceLease: lease,
+      stillAdmitted: () => getLease(auth.entry.space) !== null,
+      reject: (status, statusText) => writeUpgradeRejection(socket, status, statusText),
+    });
+  } finally {
+    leaveFn?.(auth.entry.space);
+  }
+}
+
+export interface AttachCollabOptions {
+  /** Override active-active relay transport (defaults to global `getInternalRpcTransport()`). */
+  clusterRelay?: InternalRpcTransport;
+  /** Optional local owned-space lease lookup (must return null unless space state is `'owned'`). */
+  getOwnedSpaceLease?: (space: string) => OwnedSpaceLeaseInfo | null;
+  /** Optional external client identity extractor for relayed WS upgrades. */
+  extractClientIdentity?: (req: IncomingMessage) => ClientIdentity;
+  /** Optional in-flight tracker so local upgrades cannot race into a space being drained. */
+  enterInFlight?: (space: string) => boolean;
+  leaveInFlight?: (space: string) => void;
+}
+
+function defaultUpgradeClientIdentity(req: IncomingMessage): ClientIdentity {
+  const host = typeof req.headers.host === 'string' && req.headers.host ? req.headers.host : 'localhost';
+  const rawIp = req.socket.remoteAddress ?? '127.0.0.1';
+  const ip = rawIp.startsWith('::ffff:') ? rawIp.slice('::ffff:'.length) : rawIp;
+  const proto: 'http' | 'https' = (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http';
+  return { ip, host, proto };
+}
+
 /** Wires a ws.Server onto the Fastify http.Server for upgrade requests under /collab/<pageId>. */
-export function attachToServer(httpServer: HttpServer): void {
+export function attachToServer(httpServer: HttpServer, opts: AttachCollabOptions = {}): void {
   const wss = new WS.WebSocketServer({ noServer: true });
   httpServer.on('upgrade', (req, socket, head) => {
     void (async () => {
       const url = new URL(req.url ?? '/', 'http://internal');
       if (!url.pathname.startsWith('/collab')) return;
+      // Req #3: strip spoofable internal headers on raw public WS upgrades too.
+      stripPublicInternalHeaders(req.headers);
+
       // A standby, draining or fenced pod opens no room (cluster mode).
-      const generation = cluster.getHeldLease()?.generation;
-      const admitted = () => cluster.acceptsTraffic() && (!cluster.isClusterMode() || (generation !== undefined && cluster.getHeldLease()?.generation === generation));
+      const generation = cluster.getHeldPodLease()?.generation;
+      const admitted = () =>
+        cluster.acceptsTraffic() &&
+        (!cluster.isClusterMode() || (generation !== undefined && cluster.getHeldPodLease()?.generation === generation));
       if (!admitted()) {
         rejectUpgrade(socket, 503, 'Service Unavailable');
         return;
       }
-      const docName = decodeURIComponent(url.pathname.replace(/^\/collab\/?/, ''));
+      const docName = safeDecodeCollabDocName(url.pathname);
       if (!docName) {
         rejectUpgrade(socket, 400, 'Bad Request');
         return;
       }
 
-      // Raw upgrade request: never passes through Fastify/@fastify/cookie, so the
-      // session cookie is parsed by hand here (session.parseCookieHeader).
-      //
-      // Deliberately session.userForToken (cookie-hash lookup only), NOT
-      // session.resolveAuth/userForRequest — round 7's PAT Bearer support is
-      // intentionally NOT wired in here. DEV-PLAN round 7: "WS /collab does
-      // NOT accept a PAT (cookie-only)". A PAT is meant for scripted/MCP callers making
-      // discrete, auditable calls (each write attributed to the token owner,
-      // MCP writes flagged source=mcp); the live collaborative editor's Y.Doc
-      // session is a browser-only concept with no equivalent "scope" story for
-      // an open-ended real-time stream, so it stays cookie-only.
-      const cookieToken = session.upgradeSessionToken(req);
-      // Before anything about access is read: a change from here on is judged again once the socket is open.
-      const mark = accessMark();
-      const user = await session.userForToken(cookieToken);
-      // An unknown page and one the caller may not open answer alike (401 anonymous, 404 signed in), so the
-      // room name is no existence probe. 'dir:' ids are synthetic folder nodes, never a room.
-      const deny = () => rejectUpgrade(socket, user ? 404 : 401, user ? 'Not Found' : 'Unauthorized');
-      const entry = docName.startsWith('dir:') ? undefined : await storage.getEntry(docName);
-      if (!entry) {
-        deny();
+      // Req #4: authenticate and authorize BEFORE owner lookup or space claim.
+      const auth = await authorizeCollabUpgrade(req, url, docName);
+      if (!auth.ok) {
+        rejectUpgrade(socket, auth.status, auth.statusText);
         return;
       }
 
-      const credentials: CollabCredentials = {
-        sessionToken: cookieToken,
-        shareToken: url.searchParams.get('share'),
-        expectedOwner: url.searchParams.get('offlineOwner'),
+      type ActiveActiveRuntimeLike = {
+        getOwnedSpace?: (space: string) => { state: string; term: bigint; generation: number } | undefined;
+        enterInFlight?: (space: string) => boolean;
+        leaveInFlight?: (space: string) => void;
       };
-      const access = await resolveCollabAccess(user, credentials, entry);
-      if (!access) {
-        deny();
-        return;
-      }
-      const { role, guestIdentity } = access;
-      // A pdf/office/canvas/base/artifact page is never a Yjs document: nothing for a room to hold. Checked only
-      // once access is established, so the kind of a page the caller cannot open is not revealed either.
-      if (entry.kind === 'pdf' || entry.kind === 'office' || entry.kind === 'canvas' || entry.kind === 'base' || entry.kind === 'artifact') {
-        rejectUpgrade(socket, 400, 'Bad Request');
-        return;
+      const rt = cluster.clusterRuntime() as ActiveActiveRuntimeLike | null;
+
+      const getLease = (space: string): OwnedSpaceLeaseInfo | null => {
+        if (opts.getOwnedSpaceLease) return opts.getOwnedSpaceLease(space);
+        if (rt?.getOwnedSpace) {
+          const owned = rt.getOwnedSpace(space);
+          if (!owned || owned.state !== 'owned') return null;
+          return { term: owned.term, generation: owned.generation };
+        }
+        const held = cluster.getHeldLease(space);
+        return held ? { term: held.term, generation: held.generation } : null;
+      };
+
+      const enterFn = opts.enterInFlight ?? (rt?.enterInFlight ? (s: string) => rt.enterInFlight!(s) : undefined);
+      const leaveFn = opts.leaveInFlight ?? (rt?.leaveInFlight ? (s: string) => rt.leaveInFlight!(s) : undefined);
+
+      const acceptLocal = async () => {
+        const isActiveActive = cluster.clusterConfig()?.mode === 'active-active';
+        const spaceLease = cluster.isClusterMode() ? getLease(auth.entry.space) : null;
+        if (isActiveActive && !spaceLease) {
+          rejectUpgrade(socket, 503, 'Service Unavailable');
+          return;
+        }
+        if (isActiveActive && enterFn && !enterFn(auth.entry.space)) {
+          rejectUpgrade(socket, 503, 'Service Unavailable');
+          return;
+        }
+        try {
+          await acceptCollabOnOwner({
+            wss,
+            req,
+            socket,
+            head,
+            docName,
+            auth,
+            spaceLease,
+            stillAdmitted: () => admitted() && (!cluster.isClusterMode() || getLease(auth.entry.space) !== null),
+            reject: (status, statusText) => rejectUpgrade(socket, status, statusText),
+          });
+        } finally {
+          if (isActiveActive) leaveFn?.(auth.entry.space);
+        }
+      };
+
+      if (cluster.clusterConfig()?.mode === 'active-active') {
+        const transport = opts.clusterRelay ?? getInternalRpcTransport();
+        if (transport) {
+          const clientIdentity = opts.extractClientIdentity
+            ? opts.extractClientIdentity(req)
+            : defaultUpgradeClientIdentity(req);
+          const { relayCollabUpgrade } = await import('./cluster/relay.js');
+          await relayCollabUpgrade({
+            req,
+            socket,
+            head,
+            space: auth.entry.space,
+            mtls: transport.mtls,
+            coordinator: transport.coordinator,
+            clientIdentity,
+            secretOverride: transport.secretOverride,
+            handoverTimeoutMs: transport.handoverTimeoutMs,
+            requestTimeoutMs: transport.requestTimeoutMs,
+            onLocal: acceptLocal,
+          });
+          return;
+        }
       }
 
-      if (!admitted()) return rejectUpgrade(socket, 503, 'Service Unavailable');
-      // A table tab from before `$rank` would write rows the order cannot see: it stays connected, read-only, until reloaded.
-      const staleTableClient = entry.kind === 'table' && url.searchParams.get('tableOrder') !== 'rank';
-      if (session.roleAtLeast(role, 'editor') && !staleTableClient) {
-        gitSync.recordEditor(entry.space, guestIdentity ?? { name: user!.name, email: user!.email });
-      }
-
-      // Round 8 P0 fix: seed (or await another connection's already-in-flight
-      // seed of) this doc BEFORE handing off to setupWSConnection — see
-      // ensureDocSeeded's doc comment above for the full story. Applies
-      // identically whether `user` or `guestIdentity` got us here; this was
-      // never actually a cookie-vs-share divergence.
-      try {
-        await ensureDocSeeded(docName);
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.error(`[collab] failed to seed doc ${docName} before accepting a connection:`, err);
-        rejectUpgrade(socket, 500, 'Internal Server Error');
-        return;
-      }
-
-      if (!admitted()) return rejectUpgrade(socket, 503, 'Service Unavailable');
-      wss.handleUpgrade(req, socket, head, (conn) => {
-        // Only a socket the SESSION opened (not a share link / public visit) is closed when the session is revoked or the account deactivated.
-        if (access.via === 'session' && user && cookieToken) trackConnection(user.id, cookieToken, conn);
-        // Anonymous visitor of a public site: read-only AND silent.
-        if (access.via === 'public') makeSilentViewer(conn);
-        else if (role === 'viewer' || staleTableClient) makeReadOnly(conn);
-        setupWSConnection(conn, req, { docName });
-        // After setupWSConnection, so our listener runs alongside its own.
-        (conn as MinimalEmitter).on('message', (...args: unknown[]) => {
-          const raw = args[0] as ArrayBuffer | Uint8Array;
-          if (isSyncStep1Frame(raw)) replyWithOwnStateVector(conn, docName);
-        });
-        trackCollabSocket({ socket: conn, credentials, entry, granted: access }, mark);
-      });
-    })();
+      await acceptLocal();
+    })().catch(() => {
+      rejectUpgrade(socket, 500, 'Internal Server Error');
+    });
   });
 }

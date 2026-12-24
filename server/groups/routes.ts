@@ -22,6 +22,7 @@
  * assertSpacesKeepAdmin): a 409 rolls the whole change back.
  */
 import type { FastifyInstance } from 'fastify';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import {
   addGroupMembersBodySchema,
   createGroupBodySchema,
@@ -267,14 +268,15 @@ export async function removeSpaceGroupFor(actor: User, space: string, groupId: s
 // --- routes -----------------------------------------------------------------------
 
 export function registerGroupRoutes(app: FastifyInstance): void {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
   const params = (request: { params: unknown }) => request.params as { id: string; userId: string; space: string; groupId: string };
 
-  app.get('/api/groups', async (request) => {
+  app.get('/api/groups', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return { groups: await listGroupsFor(request.authUser!) };
   });
 
-  app.post('/api/groups', async (request, reply) => {
+  app.post('/api/groups', noneRoute, async (request, reply) => {
     assertNotDemoAccount(request.authUser!, 'Creating a group');
     session.requireCookieAuth(request);
     const body = parseBody(createGroupBodySchema, request.body);
@@ -282,58 +284,58 @@ export function registerGroupRoutes(app: FastifyInstance): void {
     return createGroupFor(request.authUser!, body);
   });
 
-  app.get('/api/groups/:id', async (request) => {
+  app.get('/api/groups/:id', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return getGroupDetailFor(request.authUser!, params(request).id);
   });
 
-  app.patch('/api/groups/:id', async (request) => {
+  app.patch('/api/groups/:id', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing a group');
     session.requireCookieAuth(request);
     const body = parseBody(updateGroupBodySchema, request.body);
     return updateGroupFor(request.authUser!, params(request).id, body);
   });
 
-  app.delete('/api/groups/:id', async (request) => {
+  app.delete('/api/groups/:id', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Deleting a group');
     session.requireCookieAuth(request);
     await deleteGroupFor(request.authUser!, params(request).id);
     return { ok: true };
   });
 
-  app.get('/api/groups/:id/spaces', async (request) => {
+  app.get('/api/groups/:id/spaces', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return { spaces: await listGroupSpacesFor(request.authUser!, params(request).id) };
   });
 
-  app.post('/api/groups/:id/members', async (request) => {
+  app.post('/api/groups/:id/members', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing group members');
     session.requireCookieAuth(request);
     const body = parseBody(addGroupMembersBodySchema, request.body);
     return addGroupMembersFor(request.authUser!, params(request).id, body);
   });
 
-  app.put('/api/groups/:id/members/:userId', async (request) => {
+  app.put('/api/groups/:id/members/:userId', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing group members');
     session.requireCookieAuth(request);
     const body = parseBody(setGroupManagerBodySchema, request.body);
     return setGroupManagerFor(request.authUser!, params(request).id, params(request).userId, body.isManager);
   });
 
-  app.delete('/api/groups/:id/members/:userId', async (request) => {
+  app.delete('/api/groups/:id/members/:userId', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing group members');
     session.requireCookieAuth(request);
     return removeGroupMemberFor(request.authUser!, params(request).id, params(request).userId);
   });
 
-  app.put('/api/spaces/:space/groups/:groupId', async (request) => {
+  app.put('/api/spaces/:space/groups/:groupId', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing space members and roles');
     session.requireCookieAuth(request);
     const body = parseBody(setSpaceGroupRoleBodySchema, request.body);
     return setSpaceGroupRoleFor(request.authUser!, params(request).space, params(request).groupId, body.role);
   });
 
-  app.delete('/api/spaces/:space/groups/:groupId', async (request) => {
+  app.delete('/api/spaces/:space/groups/:groupId', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Removing a space member');
     session.requireCookieAuth(request);
     await removeSpaceGroupFor(request.authUser!, params(request).space, params(request).groupId);

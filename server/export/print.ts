@@ -30,6 +30,9 @@ import remarkGfm from 'remark-gfm';
 import remarkParse from 'remark-parse';
 import remarkRehype from 'remark-rehype';
 import { unified } from 'unified';
+import { isClusterMode } from '../cluster/index.js';
+import { SpaceOwnershipLostError } from '../cluster/spaceContext.js';
+import { poolQuery, poolQueryOne } from '../db/pool.js';
 import { readFileForExport, type MayReadFile } from '../fileAccess.js';
 import * as storage from '../storage.js';
 import type { PageIndexEntry } from '../storage.js';
@@ -156,7 +159,8 @@ export async function inlineLocalAssets(html: string, space: string, baseUrl: st
         continue;
       }
       replacements.set(whole, `<img${before} src="data:${mime};base64,${data.toString('base64')}"${after}>`);
-    } catch {
+    } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       // Missing/unreadable file: leave the original tag. A broken image is a
       // far better outcome than a failed export.
     }
@@ -316,16 +320,33 @@ function sweep(now: number): void {
 }
 
 /** Mints a one-shot, 60-second ticket for an already-authorized print document. */
-export function issuePrintTicket(html: string): string {
+export async function issuePrintTicket(html: string): Promise<string> {
+  const id = randomBytes(24).toString('hex');
+  if (isClusterMode()) {
+    await poolQuery(
+      `INSERT INTO cluster_print_tickets (ticket, payload, expires_at)
+       VALUES ($1, $2::jsonb, now() + ($3 || ' milliseconds')::interval)`,
+      [id, JSON.stringify({ html }), String(PRINT_TICKET_TTL_MS)],
+    );
+    return id;
+  }
   const now = Date.now();
   sweep(now);
-  const id = randomBytes(24).toString('hex');
   tickets.set(id, { html, expires: now + PRINT_TICKET_TTL_MS });
   return id;
 }
 
 /** Single use: a ticket is consumed by the first fetch and is dead afterwards. */
-export function consumePrintTicket(id: string): string | undefined {
+export async function consumePrintTicket(id: string): Promise<string | undefined> {
+  if (isClusterMode()) {
+    const row = await poolQueryOne<{ payload: { html?: unknown } }>(
+      `DELETE FROM cluster_print_tickets
+       WHERE ticket = $1 AND expires_at > now()
+       RETURNING payload`,
+      [id],
+    );
+    return typeof row?.payload?.html === 'string' ? row.payload.html : undefined;
+  }
   const now = Date.now();
   sweep(now);
   const t = tickets.get(id);

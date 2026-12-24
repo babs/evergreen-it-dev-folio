@@ -17,11 +17,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { ApiTokenScope, User } from '../../shared/contracts.js';
 import { captureServerEvent, clientNameProp } from '../analytics.js';
 import { recordAudit } from '../audit.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import * as authStore from '../auth/store.js';
 import * as session from '../auth/session.js';
 import { publicUrlOrOrigin, requestOrigin } from '../publicUrl.js';
 import { isDemoMode } from '../demo.js';
 import { DEMO_OAUTH_PER_MINUTE } from '../demoLimits.js';
+import { __resetRateLimitBucketForTests, checkClusterRateLimit } from '../rateLimit.js';
 import { notFound } from '../errors.js';
 import { ClientMetadataError, fetchClientMetadata, isMetadataClientId } from './cimd.js';
 import { exchangeAuthorizationCode } from './exchange.js';
@@ -92,31 +94,18 @@ export function buildAuthorizationServerMetadata(issuer: string): Record<string,
 }
 
 // ---------------------------------------------------------------------------
-// Rate limiting (in memory, per IP and bucket: these endpoints are unauthenticated)
+// Rate limiting (unified cluster limiter, per IP and bucket: these endpoints are unauthenticated)
 // ---------------------------------------------------------------------------
 
-const hits = new Map<string, number[]>();
-function rateLimited(bucket: string, ip: string, max: number, windowMs: number): boolean {
-  const now = Date.now();
-  const key = `${bucket}|${ip}`;
-  const recent = (hits.get(key) ?? []).filter((t) => t > now - windowMs);
-  if (recent.length >= max) {
-    hits.set(key, recent);
-    return true;
-  }
-  recent.push(now);
-  hits.set(key, recent);
-  if (hits.size > 5000) {
-    for (const [k, v] of hits) if (v.every((t) => t <= now - 3_600_000)) hits.delete(k);
-  }
-  return false;
+async function oauthRateLimited(bucket: string, ip: string, max: number, windowMs: number): Promise<boolean> {
+  return (await checkClusterRateLimit(`oauth:${bucket}`, ip, max, windowMs)).limited;
 }
 /** Public demo only: the extra per-IP cap on the two endpoints that mint credentials (POST /oauth/authorize, POST /oauth/token). */
-function demoOAuthLimited(bucket: string, ip: string): boolean {
-  return isDemoMode() && rateLimited(`demo-${bucket}`, ip, DEMO_OAUTH_PER_MINUTE, 60 * 1000);
+async function demoOAuthLimited(bucket: string, ip: string): Promise<boolean> {
+  return isDemoMode() && (await oauthRateLimited(`demo-${bucket}`, ip, DEMO_OAUTH_PER_MINUTE, 60 * 1000));
 }
 export function __resetOAuthRateLimitsForTests(): void {
-  hits.clear();
+  __resetRateLimitBucketForTests('oauth:', true);
 }
 
 // ---------------------------------------------------------------------------
@@ -178,15 +167,16 @@ async function resolveClient(clientId: string): Promise<store.OAuthClient> {
 // ---------------------------------------------------------------------------
 
 export async function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRouteOptions): Promise<void> {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
   // Discovery documents are public and cacheable. Both the plain and the path-inserted form of
   // the protected-resource URL are served: clients try either, depending on their version.
   const discovery = (build: (issuer: string) => Record<string, unknown>) => async (request: FastifyRequest, reply: FastifyReply) => {
     reply.header('cache-control', 'public, max-age=300');
     return build(issuerFor(request));
   };
-  app.get('/.well-known/oauth-protected-resource', discovery(buildProtectedResourceMetadata));
-  app.get('/.well-known/oauth-protected-resource/mcp', discovery(buildProtectedResourceMetadata));
-  app.get('/.well-known/oauth-authorization-server', discovery(buildAuthorizationServerMetadata));
+  app.get('/.well-known/oauth-protected-resource', noneRoute, discovery(buildProtectedResourceMetadata));
+  app.get('/.well-known/oauth-protected-resource/mcp', noneRoute, discovery(buildProtectedResourceMetadata));
+  app.get('/.well-known/oauth-authorization-server', noneRoute, discovery(buildAuthorizationServerMetadata));
 
   // OAuth endpoints take application/x-www-form-urlencoded (token, revoke, the consent form), which Fastify does not parse by itself.
   await app.register(async (oauth) => {
@@ -199,8 +189,8 @@ export async function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoute
     });
 
     // --- Dynamic Client Registration (RFC 7591) ---------------------------
-    oauth.post('/oauth/register', async (request, reply) => {
-      if (rateLimited('register', request.ip, 20, 60 * 60 * 1000)) return oauthError(reply, 429, 'temporarily_unavailable', 'too many registrations, try again later');
+    oauth.post('/oauth/register', noneRoute, async (request, reply) => {
+      if (await oauthRateLimited('register', request.ip, 20, 60 * 60 * 1000)) return oauthError(reply, 429, 'temporarily_unavailable', 'too many registrations, try again later');
       const body = typeof request.body === 'object' && request.body !== null ? (request.body as Record<string, unknown>) : null;
       if (!body) return oauthError(reply, 400, 'invalid_client_metadata', 'request body must be a JSON object');
       const uris = body.redirect_uris;
@@ -244,8 +234,8 @@ export async function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoute
     });
 
     // --- Authorization endpoint -------------------------------------------
-    oauth.get('/oauth/authorize', async (request, reply) => {
-      if (rateLimited('authorize', request.ip, 60, 60 * 1000)) return htmlError(reply, 429, 'Too many requests. Try again in a minute.');
+    oauth.get('/oauth/authorize', noneRoute, async (request, reply) => {
+      if (await oauthRateLimited('authorize', request.ip, 60, 60 * 1000)) return htmlError(reply, 429, 'Too many requests. Try again in a minute.');
       const q = asParams(request.query);
       const issuer = issuerFor(request);
 
@@ -312,9 +302,9 @@ export async function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoute
     });
 
     // --- Consent decision (CSRF-protected by the single-use request id) -----
-    oauth.post('/oauth/authorize', async (request, reply) => {
-      if (demoOAuthLimited('authorize-post', request.ip)) return htmlError(reply.header('Retry-After', '60'), 429, 'Too many requests. Try again in a minute.');
-      if (rateLimited('authorize', request.ip, 60, 60 * 1000)) return htmlError(reply, 429, 'Too many requests. Try again in a minute.');
+    oauth.post('/oauth/authorize', noneRoute, async (request, reply) => {
+      if (await demoOAuthLimited('authorize-post', request.ip)) return htmlError(reply.header('Retry-After', '60'), 429, 'Too many requests. Try again in a minute.');
+      if (await oauthRateLimited('authorize', request.ip, 60, 60 * 1000)) return htmlError(reply, 429, 'Too many requests. Try again in a minute.');
       const body = asParams(request.body);
       const user = await cookieUser(request);
       if (!user) return htmlError(reply, 401, 'Your Folio session has ended. Sign in and start the connection again.');
@@ -347,9 +337,9 @@ export async function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoute
     });
 
     // --- Token endpoint -----------------------------------------------------
-    oauth.post('/oauth/token', async (request, reply) => {
-      if (demoOAuthLimited('token', request.ip)) return oauthError(reply.header('Retry-After', '60'), 429, 'temporarily_unavailable', 'too many requests');
-      if (rateLimited('token', request.ip, 120, 60 * 1000)) return oauthError(reply, 429, 'temporarily_unavailable', 'too many requests');
+    oauth.post('/oauth/token', noneRoute, async (request, reply) => {
+      if (await demoOAuthLimited('token', request.ip)) return oauthError(reply.header('Retry-After', '60'), 429, 'temporarily_unavailable', 'too many requests');
+      if (await oauthRateLimited('token', request.ip, 120, 60 * 1000)) return oauthError(reply, 429, 'temporarily_unavailable', 'too many requests');
       const p = asParams(request.body);
       const issuer = issuerFor(request);
       const resource = mcpResourceFor(issuer);
@@ -396,8 +386,8 @@ export async function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoute
     });
 
     // --- Revocation (RFC 7009) ---------------------------------------------
-    oauth.post('/oauth/revoke', async (request, reply) => {
-      if (rateLimited('revoke', request.ip, 120, 60 * 1000)) return oauthError(reply, 429, 'temporarily_unavailable', 'too many requests');
+    oauth.post('/oauth/revoke', noneRoute, async (request, reply) => {
+      if (await oauthRateLimited('revoke', request.ip, 120, 60 * 1000)) return oauthError(reply, 429, 'temporarily_unavailable', 'too many requests');
       const p = asParams(request.body);
       reply.header('cache-control', 'no-store');
       if (!p.token) return oauthError(reply, 400, 'invalid_request', 'token is required');
@@ -412,11 +402,11 @@ export async function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoute
   // --- "Connected apps" (cookie session only, like /api/me/tokens) -----------
   await app.register(async (protectedScope) => {
     protectedScope.addHook('onRequest', session.requireSession);
-    protectedScope.get('/api/me/oauth-connections', async (request) => {
+    protectedScope.get('/api/me/oauth-connections', noneRoute, async (request) => {
       session.requireCookieAuth(request);
       return { connections: await store.listConnections(request.authUser!.id) };
     });
-    protectedScope.delete('/api/me/oauth-connections/:id', async (request) => {
+    protectedScope.delete('/api/me/oauth-connections/:id', noneRoute, async (request) => {
       session.requireCookieAuth(request);
       const { id } = request.params as { id: string };
       if (!UUID_RE.test(id) || !(await store.revokeConnection(request.authUser!.id, id))) throw notFound('connection');

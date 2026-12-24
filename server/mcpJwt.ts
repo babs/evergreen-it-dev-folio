@@ -849,12 +849,16 @@ export async function resolveExternalMcpJwt(
     return { status: 'forbidden', message: 'access denied' };
   }
 
+  const exp = payload.exp;
+  if (typeof exp !== 'number' || !Number.isFinite(exp)) return { status: 'unauthenticated' };
+
   return {
     status: 'ok',
     auth: {
       user: resolved.user,
       scopes: [...scopes],
       tokenId,
+      authContext: { authKind: 'external-jwt', tokenId, exp },
     },
   };
 }

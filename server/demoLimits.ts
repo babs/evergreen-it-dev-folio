@@ -11,13 +11,13 @@
  * writing tool call (page markdown, board scene, table rows) at most 200 KiB, and 30 requests
  * a minute per IP on POST /oauth/authorize and POST /oauth/token (oauth/routes.ts).
  *
- * Storage: in process memory, a sliding window like auth/session.ts's login limiter and
- * forms/rateLimit.ts. The demo is ONE instance, so there is nothing to share, and unlike the
- * login limiter this is an abuse backstop, not a security control, so a restart resetting the
- * counters is acceptable. (The login limiter's Redis variant is not reused: the demo does not
- * need Redis.) The IP is request.ip, which is the real client address only with TRUST_PROXY set.
+ * Storage: delegates to `checkClusterRateLimit` (`server/rateLimit.ts`), which uses Redis
+ * when available, falls back to PostgreSQL (`cluster_rate_limits`) in cluster modes without
+ * Redis, and uses in-process memory in single-instance (`off`) mode without Redis. The IP is
+ * request.ip, which is the real client address only with TRUST_PROXY set.
  */
 import { isDemoMode } from './demo.js';
+import { __resetRateLimitBucketForTests, checkClusterRateLimit } from './rateLimit.js';
 
 const DEFAULT_MCP_RPM = 60;
 const DEFAULT_MCP_WRITES_PER_HOUR = 100;
@@ -26,6 +26,8 @@ const HOUR_MS = 3_600_000;
 
 /** Largest /mcp request body in demo mode. Fastify's own default is the same 1 MiB; this pins it so the demo does not depend on that default. */
 export const DEMO_MCP_MAX_BODY_BYTES = 1024 * 1024;
+/** Largest /mcp body outside the demo (was 1 MB): room for publish_artifact with its data inlined. Bigger bundles go through the web upload (50 MB). */
+export const MCP_MAX_BODY_BYTES = 25 * 1024 * 1024;
 /** Largest `arguments` of ONE writing tool call in demo mode (what update_page/create_page would write, and a board scene or a batch of table rows). */
 export const DEMO_MCP_MAX_WRITE_ARGS_BYTES = 200 * 1024;
 /** POST /oauth/authorize and POST /oauth/token, per IP per minute, in demo mode. */
@@ -48,56 +50,26 @@ export interface DemoLimitResult {
   retryAfterSeconds: number;
 }
 
-const hits = new Map<string, number[]>();
-let lastSweep = 0;
-
-function sweep(now: number): void {
-  if (now - lastSweep < MINUTE_MS) return;
-  lastSweep = now;
-  for (const [key, stamps] of hits) if (stamps[stamps.length - 1] <= now - HOUR_MS) hits.delete(key);
-}
-
-/**
- * Sliding window: `cost` hits against `max` per `windowMs`. A refused call records nothing, so
- * a client that keeps hammering cannot extend its own lockout.
- */
-function consume(bucket: string, key: string, cost: number, max: number, windowMs: number): DemoLimitResult {
-  const now = Date.now();
-  sweep(now);
-  const id = `${bucket}|${key}`;
-  const recent = (hits.get(id) ?? []).filter((t) => t > now - windowMs);
-  if (recent.length + cost > max) {
-    hits.set(id, recent);
-    const needFree = recent.length + cost - max; // the window must shed this many hits
-    const oldest = recent[Math.min(needFree, recent.length) - 1] ?? now;
-    return { limited: true, retryAfterSeconds: Math.max(1, Math.ceil((oldest + windowMs - now) / 1000)) };
-  }
-  for (let i = 0; i < cost; i++) recent.push(now);
-  hits.set(id, recent);
-  return { limited: false, retryAfterSeconds: 0 };
-}
-
 /** An authenticated /mcp request: FOLIO_DEMO_MCP_RPM per minute per user+IP. */
-export function checkDemoMcpRate(userId: string, ip: string): DemoLimitResult {
+export async function checkDemoMcpRate(userId: string, ip: string): Promise<DemoLimitResult> {
   if (!isDemoMode()) return { limited: false, retryAfterSeconds: 0 };
-  return consume('mcp-rpm', `${userId}|${ip}`, 1, demoMcpRpm(), MINUTE_MS);
+  return checkClusterRateLimit('demo:mcp-rpm', `${userId}|${ip}`, demoMcpRpm(), MINUTE_MS);
 }
 
 /** A /mcp request that failed authentication: the same per-minute cap per IP, so token guessing is throttled too. */
-export function checkDemoMcpAnonymousRate(ip: string): DemoLimitResult {
+export async function checkDemoMcpAnonymousRate(ip: string): Promise<DemoLimitResult> {
   if (!isDemoMode()) return { limited: false, retryAfterSeconds: 0 };
-  return consume('mcp-anon', ip, 1, demoMcpRpm(), MINUTE_MS);
+  return checkClusterRateLimit('demo:mcp-anon', ip, demoMcpRpm(), MINUTE_MS);
 }
 
 /** `writeCalls` writing tool calls in one request: FOLIO_DEMO_MCP_WRITES_PER_HOUR per hour per IP. All or nothing. */
-export function checkDemoMcpWrites(ip: string, writeCalls: number): DemoLimitResult {
+export async function checkDemoMcpWrites(ip: string, writeCalls: number): Promise<DemoLimitResult> {
   if (!isDemoMode() || writeCalls <= 0) return { limited: false, retryAfterSeconds: 0 };
-  return consume('mcp-writes', ip, writeCalls, demoMcpWritesPerHour(), HOUR_MS);
+  return checkClusterRateLimit('demo:mcp-writes', ip, demoMcpWritesPerHour(), HOUR_MS, writeCalls);
 }
 
 export function __resetDemoLimitsForTests(): void {
-  hits.clear();
-  lastSweep = 0;
+  __resetRateLimitBucketForTests('demo:', true);
 }
 
 export interface McpBodyInspection {

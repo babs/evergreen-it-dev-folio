@@ -22,12 +22,13 @@
  * directories. Sidecars are never pages and never files of the files index
  * (the scan skips dot folders).
  */
-import fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import type { PageKind } from '../shared/contracts.js';
 import { readFrontmatterBlock, writeFrontmatterKeys, type FrontmatterKeyEdit } from './frontmatter.js';
-import { writeFileAtomic } from './atomicWrite.js';
-import { readRepoTextFile, removeRepoPath, repairIfStaleLateWrite } from './cluster/lateWrite.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import { isInsideOwnRepo } from './repoBoundary.js';
 
 export const SIDECAR_DIR = '.folio';
@@ -71,9 +72,10 @@ async function dirsAreSafe(contentRoot: string, relDir: string): Promise<boolean
   for (const part of relDir.split('/')) {
     abs = path.join(abs, part);
     try {
-      const st = await fs.lstat(abs);
+      const st = await spaceFs.lstat(abs);
       if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    } catch {
+    } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       return true;
     }
   }
@@ -83,7 +85,7 @@ async function dirsAreSafe(contentRoot: string, relDir: string): Promise<boolean
 /** mkdir -p of `relDir` under the content root, refusing a symlink or a file on the way. */
 export async function ensureSidecarDirs(contentRoot: string, relDir: string): Promise<void> {
   if (!(await dirsAreSafe(contentRoot, relDir))) throw new Error(`${relDir} is not a directory in the repository`);
-  await fs.mkdir(absOf(contentRoot, relDir), { recursive: true });
+  await spaceFs.mkdir(absOf(contentRoot, relDir), { recursive: true });
 }
 
 /** The sidecar's text, or null (none, too big, a symlink, under a symlinked folder). */
@@ -92,23 +94,19 @@ export async function readSidecarText(contentRoot: string, pageRelPath: string):
   const rel = sidecarRelPath(pageRelPath);
   if (!(await dirsAreSafe(contentRoot, path.posix.dirname(rel)))) return null;
   const abs = absOf(contentRoot, rel);
-  // Repair stale late-writes (including a stale unlink or oversized write) before lstat, and let DB/lease errors propagate.
-  await repairIfStaleLateWrite(abs);
-  let st;
+  let opened: { fh: FileHandle; stat: Stats };
   try {
-    st = await fs.lstat(abs);
+    opened = await spaceFs.openRead(abs);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR' || code === 'ELOOP' || code === 'EINVAL') return null;
     throw err;
   }
-  if (!st.isFile() || st.size > SIDECAR_MAX_BYTES) return null;
   try {
-    return await readRepoTextFile(abs);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') return null;
-    throw err;
+    if (!opened.stat.isFile() || opened.stat.size > SIDECAR_MAX_BYTES) return null;
+    return (await opened.fh.readFile()).toString('utf8');
+  } finally {
+    await opened.fh.close().catch(() => {});
   }
 }
 
@@ -164,8 +162,9 @@ async function pruneEmptyDirs(contentRoot: string, relDir: string): Promise<void
   let dir = relDir;
   while (dir.startsWith(`${SIDECAR_DIR}/`)) {
     try {
-      await fs.rmdir(absOf(contentRoot, dir));
-    } catch {
+      await spaceFs.rmdir(absOf(contentRoot, dir));
+    } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       return; // not empty (or gone): stop
     }
     dir = path.posix.dirname(dir);
@@ -178,15 +177,21 @@ export async function putSidecarText(contentRoot: string, pageRelPath: string, t
   const rel = sidecarRelPath(pageRelPath);
   const abs = absOf(contentRoot, rel);
   if (text === null || text === '') {
-    const st = await fs.lstat(abs).catch(() => null);
-    if (st && (st.isFile() || st.isSymbolicLink())) await removeRepoPath(abs);
+    const st = await spaceFs.lstat(abs).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return null;
+    });
+    if (st && (st.isFile() || st.isSymbolicLink())) await spaceFs.rm(abs);
     await pruneEmptyDirs(contentRoot, path.posix.dirname(rel));
     return rel;
   }
   await ensureSidecarDirs(contentRoot, path.posix.dirname(rel));
-  const st = await fs.lstat(abs).catch(() => null);
-  if (st?.isSymbolicLink()) await removeRepoPath(abs);
-  await writeFileAtomic(abs, text);
+  const st = await spaceFs.lstat(abs).catch((err) => {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    return null;
+  });
+  if (st?.isSymbolicLink()) await spaceFs.rm(abs);
+  await spaceFs.writeFileAtomic(abs, text);
   return rel;
 }
 
@@ -196,7 +201,10 @@ export async function listSidecars(contentRoot: string): Promise<Map<string, str
   const root = absOf(contentRoot, SIDECAR_DIR);
   if (!(await dirsAreSafe(contentRoot, SIDECAR_DIR))) return out;
   async function walk(absDir: string, relDir: string): Promise<void> {
-    const dirents = await fs.readdir(absDir, { withFileTypes: true }).catch(() => []);
+    const dirents = await spaceFs.readdir(absDir, { withFileTypes: true }).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return [];
+    });
     for (const dirent of dirents) {
       const rel = `${relDir}/${dirent.name}`;
       if (dirent.isDirectory()) {
@@ -207,15 +215,24 @@ export async function listSidecars(contentRoot: string): Promise<Map<string, str
       const pageRel = pageRelOfSidecar(rel);
       if (!pageRel) continue;
       const abs = path.join(absDir, dirent.name);
-      // Repair before lstat and let DB/lease errors propagate; isolate per-file FS read errors so one unreadable sidecar never drops the rest.
-      await repairIfStaleLateWrite(abs);
-      const st = await fs.lstat(abs).catch(() => null);
-      if (!st || !st.isFile() || st.size > SIDECAR_MAX_BYTES) continue;
-      const text = await readRepoTextFile(abs).catch((err) => {
-        if (['ENOENT', 'EISDIR', 'ENOTDIR', 'EACCES', 'EPERM', 'EIO'].includes(err?.code)) return null;
+      let opened: { fh: FileHandle; stat: Stats };
+      try {
+        opened = await spaceFs.openRead(abs);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (['ENOENT', 'EISDIR', 'ENOTDIR', 'EACCES', 'EPERM', 'EIO', 'ELOOP', 'EINVAL'].includes(code ?? '')) continue;
         throw err;
-      });
-      if (text !== null) out.set(pageRel, text);
+      }
+      try {
+        if (!opened.stat.isFile() || opened.stat.size > SIDECAR_MAX_BYTES) continue;
+        const text = (await opened.fh.readFile()).toString('utf8');
+        out.set(pageRel, text);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (!['ENOENT', 'EISDIR', 'ENOTDIR', 'EACCES', 'EPERM', 'EIO'].includes(code ?? '')) throw err;
+      } finally {
+        await opened.fh.close().catch(() => {});
+      }
     }
   }
   await walk(root, SIDECAR_DIR);
@@ -249,6 +266,7 @@ export async function moveSidecars(contentRoot: string, fromRel: string, toRel: 
       touched.push(await putSidecarText(contentRoot, target, text));
       touched.push(await putSidecarText(contentRoot, pageRel, null));
     } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       // eslint-disable-next-line no-console
       console.error(`[props] could not move the properties of ${pageRel} to ${target}:`, err);
     }
@@ -262,6 +280,7 @@ export async function copySidecar(fromRoot: string, fromRel: string, toRoot: str
   const text = await readSidecarText(fromRoot, fromRel);
   if (text === null) return;
   await putSidecarText(toRoot, toRel, text).catch((err) => {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     // eslint-disable-next-line no-console
     console.error(`[props] could not copy the properties of ${fromRel} to ${toRel}:`, err);
   });
@@ -273,6 +292,7 @@ export async function removeSidecars(contentRoot: string, saved: Array<{ path: s
     try {
       await putSidecarText(contentRoot, pageRel, null);
     } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       // eslint-disable-next-line no-console
       console.error(`[props] could not remove the properties of ${pageRel}:`, err);
     }

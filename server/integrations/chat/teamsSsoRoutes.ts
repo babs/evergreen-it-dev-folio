@@ -16,7 +16,9 @@ import { z } from 'zod';
 import * as session from '../../auth/session.js';
 import * as authStore from '../../auth/store.js';
 import { recordAudit } from '../../audit.js';
+import { clusterRoute } from '../../cluster/routeConfig.js';
 import { issuerFor } from '../../oauth/routes.js';
+import { __resetRateLimitBucketForTests, checkClusterRateLimit } from '../../rateLimit.js';
 import { teamsConfig } from './config.js';
 import { completeTeamsLink } from './links.js';
 import { signTicket } from './ticket.js';
@@ -25,27 +27,22 @@ import { mapTeamsUser, verifyTeamsSsoToken } from './teamsSso.js';
 
 const bodySchema = z.object({ token: z.string().max(8192), linkCode: z.string().min(1).max(200).optional() });
 
-const hits = new Map<string, number[]>();
-function limited(ip: string): boolean {
-  const now = Date.now();
-  const recent = (hits.get(ip) ?? []).filter((t) => t > now - 60_000);
-  recent.push(now);
-  hits.set(ip, recent);
-  if (hits.size > 5000) hits.clear();
-  return recent.length > 60;
+const TEAMS_SSO_BUCKET = 'teams-sso';
+async function limited(ip: string): Promise<boolean> {
+  return (await checkClusterRateLimit(TEAMS_SSO_BUCKET, ip, 60, 60_000)).limited;
 }
 export function __resetTeamsSsoRateLimitForTests(): void {
-  hits.clear();
+  __resetRateLimitBucketForTests(TEAMS_SSO_BUCKET);
 }
 
 export function registerTeamsSsoRoutes(app: FastifyInstance): void {
-  app.post('/api/integrations/teams/sso', async (request, reply) => {
+  app.post('/api/integrations/teams/sso', clusterRoute({ kind: 'none' }, 'none'), async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const cfg = teamsConfig();
     if (!cfg?.ssoAppId) return reply.status(404).send({ error: 'not found' });
     // Login CSRF: the endpoint sets a SameSite=None session cookie, so only this instance's own page may call it.
     if (!session.teamsOriginAllowed(request.headers.origin, request.headers.host)) return reply.status(403).send({ error: 'cross-origin request refused' });
-    if (limited(request.ip)) return reply.status(429).send({ error: 'too many requests' });
+    if (await limited(request.ip)) return reply.status(429).send({ error: 'too many requests' });
     const parsed = bodySchema.safeParse(request.body);
     if (!parsed.success) return reply.status(400).send({ error: 'bad request' });
     const base = issuerFor(request);

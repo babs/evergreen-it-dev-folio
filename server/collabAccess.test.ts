@@ -14,7 +14,7 @@ import type { PageMeta, User } from '../shared/contracts.js';
 import * as authStore from './auth/store.js';
 import * as collab from './collab.js';
 import { query } from './db/pool.js';
-import { deleteTestSpace, setUpTestSchema } from './db/testSchema.js';
+import { allowDelete, deleteTestSpace, setUpTestSchema } from './db/testSchema.js';
 import * as pageAccess from './pageAccess.js';
 import * as shares from './shares.js';
 import * as storage from './storage.js';
@@ -176,6 +176,24 @@ describe('access withdrawn from an open collaboration socket', { timeout: 30_000
     await shares.revokeShare(link.id);
     await until(() => guest.closes.includes(4403), 'the guest is gone');
     expect(otherGuest.closes).toEqual([]);
+  });
+
+  it('a deleted page closes for the visitors of the published site; a member stays for the page to come back', async () => {
+    const gone = await storage.createPage({ space, parentPath: '', title: 'Short lived', kind: 'doc' });
+    const insider = connect({ token: (await member('insider', 'viewer')).token, pageId: gone.id });
+    await query(`UPDATE spaces SET visibility = 'public' WHERE slug = $1`, [space]);
+    const visitor = connect({ pageId: gone.id });
+    await Promise.all([insider.synced(), visitor.synced()]);
+
+    await storage.deletePage(gone.id, owner.id, allowDelete);
+    const { recheckOpenSockets } = await import('./collabAccess.js');
+    await recheckOpenSockets();
+    await until(() => visitor.closes.includes(4403), 'the visitor is gone');
+    expect(insider.closes).toEqual([]);
+
+    await query(`UPDATE spaces SET visibility = 'private' WHERE slug = $1`, [space]);
+    insider.provider.destroy();
+    await collab.roomSettled(gone.id);
   });
 
   it('a page moved below a restricted page closes at once for those the restriction shuts out', async () => {

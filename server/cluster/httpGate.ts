@@ -5,6 +5,7 @@
  */
 import type { FastifyInstance } from 'fastify';
 import * as cluster from './index.js';
+import { clusterRoute } from './routeConfig.js';
 
 const PROBE_PATHS = new Set(['/healthz', '/api/health', '/readyz']);
 
@@ -24,7 +25,7 @@ export function registerProbesAndGate(app: FastifyInstance, readiness: () => Pro
   app.addHook('onRequest', (request, reply, next) => {
     const pathname = request.url.split('?')[0];
     if ((request.method === 'GET' || request.method === 'HEAD') && PROBE_PATHS.has(pathname)) return next();
-    const lease = cluster.getHeldLease();
+    const lease = cluster.getHeldPodLease();
     if (!cluster.acceptsTraffic() || (cluster.isClusterMode() && !lease)) {
       return reply.status(503).header('Retry-After', '2').send({ error: 'instance is not ready to serve traffic', state: state() });
     }
@@ -41,9 +42,10 @@ export function registerProbesAndGate(app: FastifyInstance, readiness: () => Pro
     // An admitted request can outlive the drain and this pod can win a later term.
     cluster.withLeaseGeneration(lease?.generation, next);
   });
-  app.get('/healthz', async () => ({ ok: true }));
-  app.get('/api/health', async () => ({ ok: true }));
-  app.get('/readyz', async (_request, reply) => {
+  const probeCfg = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/healthz', probeCfg, async () => ({ ok: true }));
+  app.get('/api/health', probeCfg, async () => ({ ok: true }));
+  app.get('/readyz', probeCfg, async (_request, reply) => {
     const r = await readiness();
     if (r.status === 200 && !cluster.acceptsTraffic()) {
       return reply.status(503).send({ ok: false, state: state(), reason: 'leadership_changed' });

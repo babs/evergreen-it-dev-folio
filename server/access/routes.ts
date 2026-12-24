@@ -20,6 +20,7 @@
  * needs its own tests, not just plumbing tests.
  */
 import type { FastifyInstance } from 'fastify';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import {
   accessBulkBodySchema,
   updateSpaceVisibilityBodySchema,
@@ -206,12 +207,13 @@ export async function getUserAccess(actor: User, targetId: string): Promise<User
  * the route even if the cookie-only rule is ever relaxed.
  */
 export function registerAccessRoutes(app: FastifyInstance): void {
-  app.get('/api/access/matrix', async (request) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/access/matrix', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return buildAccessMatrix(request.authUser!);
   });
 
-  app.post('/api/access/bulk', async (request) => {
+  app.post('/api/access/bulk', noneRoute, async (request) => {
     assertNotDemoAccount(request.authUser!, 'Changing access rights');
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
@@ -219,7 +221,7 @@ export function registerAccessRoutes(app: FastifyInstance): void {
     return applyAccessBulk(request.authUser!, body);
   });
 
-  app.patch('/api/spaces/:space', async (request) => {
+  app.patch('/api/spaces/:space', clusterRoute({ kind: 'param', name: 'space' }, 'space-admin', true), async (request) => {
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
     const { space } = request.params as { space: string };
@@ -228,14 +230,14 @@ export function registerAccessRoutes(app: FastifyInstance): void {
     return updateSpaceVisibility(request.authUser!, space, body.visibility);
   });
 
-  app.get('/api/spaces/:space/access-log', async (request) => {
+  app.get('/api/spaces/:space/access-log', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
     const entries = await getSpaceAccessLog(request.authUser!, space);
     return { entries };
   });
 
-  app.get('/api/users/:id/access', async (request) => {
+  app.get('/api/users/:id/access', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const { id } = request.params as { id: string };
     return getUserAccess(request.authUser!, id);

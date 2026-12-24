@@ -202,10 +202,13 @@ async function recheckOnce(): Promise<void> {
       const [first] = group;
       try {
         // A page that is out of the index at the moment (the trash, a sync replacing files) is judged where it last was.
-        const entry = (await storage.getEntry(first.entry.id)) ?? first.entry;
+        const current = await storage.getEntry(first.entry.id);
+        const entry = current ?? first.entry;
         const now = await resolveCollabAccess(await userOf(first.credentials.sessionToken), first.credentials, entry);
         for (const socket of group) {
-          if (stillCovers(socket.granted, now)) socket.entry = entry;
+          // A visitor has no access of their own to keep: a page that is out of the index is not published.
+          const published = current !== undefined || socket.granted.via !== 'public';
+          if (published && stillCovers(socket.granted, now)) socket.entry = entry;
           else if (open.has(socket)) closeForAccess(socket);
         }
       } catch (err) {

@@ -21,6 +21,7 @@ import * as providers from './providers.js';
 import { redirectUriFor as oidcRedirectUri } from './oidc.js';
 import { samlSpFor } from './saml.js';
 import { isScimEnabled, scimEnabledProviderIds } from '../scim/tokens.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { requestOrigin } from '../publicUrl.js';
 
 /** What the admin registers at the IdP: the OIDC redirect URL, or the SAML ACS URL plus the SP entity ID / metadata URL. */
@@ -52,7 +53,8 @@ function auditFields(body: Record<string, unknown>): Record<string, unknown> {
 }
 
 export function registerAuthProviderRoutes(app: FastifyInstance): void {
-  app.get('/api/admin/auth/providers', async (request): Promise<{ providers: AuthProviderInfo[]; secretConfigured: boolean }> => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get('/api/admin/auth/providers', noneRoute, async (request): Promise<{ providers: AuthProviderInfo[]; secretConfigured: boolean }> => {
     guard(request);
     const counts = await providers.countIdentitiesByProvider();
     const origin = requestOrigin(request);
@@ -64,7 +66,7 @@ export function registerAuthProviderRoutes(app: FastifyInstance): void {
     };
   });
 
-  app.post('/api/admin/auth/providers', async (request, reply): Promise<AuthProviderInfo> => {
+  app.post('/api/admin/auth/providers', noneRoute, async (request, reply): Promise<AuthProviderInfo> => {
     guard(request);
     assertNotDemo('Configuring single sign-on');
     const body = parseBody(authProviderBodySchema, request.body);
@@ -74,7 +76,7 @@ export function registerAuthProviderRoutes(app: FastifyInstance): void {
     return infoFor(created, requestOrigin(request), 0);
   });
 
-  app.patch('/api/admin/auth/providers/:id', async (request): Promise<AuthProviderInfo> => {
+  app.patch('/api/admin/auth/providers/:id', noneRoute, async (request): Promise<AuthProviderInfo> => {
     guard(request);
     assertNotDemo('Configuring single sign-on');
     const { id } = request.params as { id: string };
@@ -89,7 +91,7 @@ export function registerAuthProviderRoutes(app: FastifyInstance): void {
     return { ...infoFor(updated, requestOrigin(request), counts.get(updated.id) ?? 0), scimEnabled: await isScimEnabled(updated.id) };
   });
 
-  app.delete('/api/admin/auth/providers/:id', async (request) => {
+  app.delete('/api/admin/auth/providers/:id', noneRoute, async (request) => {
     guard(request);
     assertNotDemo('Configuring single sign-on');
     const { id } = request.params as { id: string };

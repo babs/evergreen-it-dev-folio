@@ -40,8 +40,10 @@
  */
 import type { CanvasDocument, LinkKind } from '../../shared/contracts.js';
 import { INDEX_META_VERSION } from '../../shared/contracts.js';
-import { query, withTransaction } from '../db/pool.js';
+import { spaceTx } from '../cluster/spaceTx.js';
+import { query } from '../db/pool.js';
 import { timeSlicer } from '../markdownAst.js';
+import { seoFieldsFromFrontmatter } from '../publicSiteMeta.js';
 import { instanceHost } from '../publicUrl.js';
 import { buildPagePathIndex, wikilinkBasenames } from '../wikilinks.js';
 import { parseCanvasMeta, parsePageMetaAsync, type ParsedPageMeta } from './parse.js';
@@ -123,81 +125,109 @@ interface ParsedMetaItem {
 /** Replaces the rows of every page of `items` in ONE transaction (one statement per table, however many pages). */
 async function writePagesMeta(items: readonly ParsedMetaItem[]): Promise<void> {
   if (items.length === 0) return;
-  // No pages and no files known yet: the kinds are provisional (phase 2 settles them); the space makes `/files/<space>/…` a path of the space.
-  const classified = items.map(({ page, meta, frontmatter }) => {
-    const sourceDir = posixParent(page.relPath);
-    const provisional: PageLookup = { ...NO_PAGES, space: page.space, appHost: instanceHost() };
-    return { page, meta, frontmatter, links: meta.links.map((l) => ({ ...l, target: classifyLinkTarget(l.syntax, l.linkPath, sourceDir, provisional) })) };
-  });
-  const ids = [...new Set(classified.map((c) => c.page.id))].sort();
-  const rowsOf = <T,>(pick: (c: (typeof classified)[number]) => T[]): T[] => classified.flatMap(pick);
-  await withTransaction(async (client) => {
-    // Two saves of one page (a debounced write-back and a REST PUT) index one after the other: without the row
-    // lock the second DELETE would not see the first one's fresh rows and both sets would stay. NO KEY UPDATE
-    // does not block the FK checks (KEY SHARE) of links pointing at this page. Locked in id order, so two
-    // batches that share pages cannot wait for each other.
-    await client.query('SELECT 1 FROM pages_index WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE', [ids]);
-    await client.query('DELETE FROM page_headings WHERE page_id = ANY($1::text[])', [ids]);
-    await client.query('DELETE FROM page_blocks WHERE page_id = ANY($1::text[])', [ids]);
-    await client.query('DELETE FROM page_tags WHERE page_id = ANY($1::text[])', [ids]);
-    await client.query('DELETE FROM page_links WHERE source_page_id = ANY($1::text[])', [ids]);
-    const headings = rowsOf((c) => c.meta.headings.map((h) => ({ id: c.page.id, h })));
-    if (headings.length > 0) {
-      await client.query(
-        `INSERT INTO page_headings (page_id, position, level, text, slug, line)
-         SELECT * FROM unnest($1::text[], $2::int[], $3::smallint[], $4::text[], $5::text[], $6::int[])`,
+  const bySpace = new Map<string, ParsedMetaItem[]>();
+  for (const item of items) {
+    let list = bySpace.get(item.page.space);
+    if (!list) {
+      list = [];
+      bySpace.set(item.page.space, list);
+    }
+    list.push(item);
+  }
+  for (const [space, spaceItems] of bySpace) {
+    // No pages and no files known yet: the kinds are provisional (phase 2 settles them); the space makes `/files/<space>/…` a path of the space.
+    const classified = spaceItems.map(({ page, meta, frontmatter }) => {
+      const sourceDir = posixParent(page.relPath);
+      const provisional: PageLookup = { ...NO_PAGES, space: page.space, appHost: instanceHost() };
+      return { page, meta, frontmatter, links: meta.links.map((l) => ({ ...l, target: classifyLinkTarget(l.syntax, l.linkPath, sourceDir, provisional) })) };
+    });
+    const ids = [...new Set(classified.map((c) => c.page.id))].sort();
+    const rowsOf = <T,>(pick: (c: (typeof classified)[number]) => T[]): T[] => classified.flatMap(pick);
+    await spaceTx(space, async () => {
+      // Two saves of one page (a debounced write-back and a REST PUT) index one after the other: without the row
+      // lock the second DELETE would not see the first one's fresh rows and both sets would stay. NO KEY UPDATE
+      // does not block the FK checks (KEY SHARE) of links pointing at this page. Locked in id order, so two
+      // batches that share pages cannot wait for each other.
+      await query('SELECT 1 FROM pages_index WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE', [ids]);
+      await query('DELETE FROM page_headings WHERE page_id = ANY($1::text[])', [ids]);
+      await query('DELETE FROM page_blocks WHERE page_id = ANY($1::text[])', [ids]);
+      await query('DELETE FROM page_tags WHERE page_id = ANY($1::text[])', [ids]);
+      await query('DELETE FROM page_links WHERE source_page_id = ANY($1::text[])', [ids]);
+      const headings = rowsOf((c) => c.meta.headings.map((h) => ({ id: c.page.id, h })));
+      if (headings.length > 0) {
+        await query(
+          `INSERT INTO page_headings (page_id, position, level, text, slug, line)
+           SELECT * FROM unnest($1::text[], $2::int[], $3::smallint[], $4::text[], $5::text[], $6::int[])`,
+          [
+            headings.map((r) => r.id),
+            headings.map((r) => r.h.position),
+            headings.map((r) => r.h.level),
+            headings.map((r) => clean(r.h.text)),
+            headings.map((r) => clean(r.h.slug)),
+            headings.map((r) => r.h.line),
+          ],
+        );
+      }
+      const blocks = rowsOf((c) => c.meta.blocks.map((b) => ({ id: c.page.id, b })));
+      if (blocks.length > 0) {
+        await query(
+          `INSERT INTO page_blocks (page_id, block_id, line)
+           SELECT * FROM unnest($1::text[], $2::text[], $3::int[]) ON CONFLICT (page_id, block_id) DO NOTHING`,
+          [blocks.map((r) => r.id), blocks.map((r) => r.b.blockId), blocks.map((r) => r.b.line)],
+        );
+      }
+      const tags = rowsOf((c) => c.meta.tags.map((t) => ({ id: c.page.id, t })));
+      if (tags.length > 0) {
+        await query(
+          `INSERT INTO page_tags (page_id, tag, source, line)
+           SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::int[])`,
+          [tags.map((r) => r.id), tags.map((r) => clean(r.t.tag)), tags.map((r) => r.t.source), tags.map((r) => r.t.line)],
+        );
+      }
+      const links = rowsOf((c) => c.links.map((l) => ({ id: c.page.id, l })));
+      if (links.length > 0) {
+        await query(
+          `INSERT INTO page_links (source_page_id, target_path, link_path, syntax, kind, fragment, fragment_kind, fragment_key, display_text, line, context)
+           SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::int[], $11::text[])`,
+          [
+            links.map((r) => r.id),
+            links.map((r) => clean(r.l.target.targetPath)),
+            links.map((r) => clean(r.l.linkPath)),
+            links.map((r) => r.l.syntax),
+            links.map((r) => r.l.target.kind),
+            links.map((r) => clean(r.l.fragment)),
+            links.map((r) => r.l.fragmentKind),
+            links.map((r) => clean(r.l.fragmentKey)),
+            links.map((r) => clean(r.l.displayText)),
+            links.map((r) => r.l.line),
+            links.map((r) => clean(r.l.context)),
+          ],
+        );
+      }
+      const seoByItem = classified.map((c) => seoFieldsFromFrontmatter(c.frontmatter));
+      await query(
+        `UPDATE pages_index p
+            SET frontmatter = v.fm::jsonb,
+                meta_version = $3,
+                seo_unlisted = CASE WHEN p.kind = 'doc' THEN v.seo_unlisted ELSE false END,
+                seo_title = CASE WHEN p.kind = 'doc' THEN v.seo_title ELSE NULL END,
+                seo_description = CASE WHEN p.kind = 'doc' THEN v.seo_description ELSE NULL END,
+                seo_image = CASE WHEN p.kind = 'doc' THEN v.seo_image ELSE NULL END
+           FROM unnest($1::text[], $2::text[], $4::boolean[], $5::text[], $6::text[], $7::text[])
+             AS v(id, fm, seo_unlisted, seo_title, seo_description, seo_image)
+          WHERE p.id = v.id`,
         [
-          headings.map((r) => r.id),
-          headings.map((r) => r.h.position),
-          headings.map((r) => r.h.level),
-          headings.map((r) => clean(r.h.text)),
-          headings.map((r) => clean(r.h.slug)),
-          headings.map((r) => r.h.line),
+          classified.map((c) => c.page.id),
+          classified.map((c) => frontmatterJson(c.frontmatter)),
+          INDEX_META_VERSION,
+          seoByItem.map((s) => s.unlisted),
+          seoByItem.map((s) => clean(s.title ?? null)),
+          seoByItem.map((s) => clean(s.description ?? null)),
+          seoByItem.map((s) => clean(s.image ?? null)),
         ],
       );
-    }
-    const blocks = rowsOf((c) => c.meta.blocks.map((b) => ({ id: c.page.id, b })));
-    if (blocks.length > 0) {
-      await client.query(
-        `INSERT INTO page_blocks (page_id, block_id, line)
-         SELECT * FROM unnest($1::text[], $2::text[], $3::int[]) ON CONFLICT (page_id, block_id) DO NOTHING`,
-        [blocks.map((r) => r.id), blocks.map((r) => r.b.blockId), blocks.map((r) => r.b.line)],
-      );
-    }
-    const tags = rowsOf((c) => c.meta.tags.map((t) => ({ id: c.page.id, t })));
-    if (tags.length > 0) {
-      await client.query(
-        `INSERT INTO page_tags (page_id, tag, source, line)
-         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::int[])`,
-        [tags.map((r) => r.id), tags.map((r) => clean(r.t.tag)), tags.map((r) => r.t.source), tags.map((r) => r.t.line)],
-      );
-    }
-    const links = rowsOf((c) => c.links.map((l) => ({ id: c.page.id, l })));
-    if (links.length > 0) {
-      await client.query(
-        `INSERT INTO page_links (source_page_id, target_path, link_path, syntax, kind, fragment, fragment_kind, fragment_key, display_text, line, context)
-         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::int[], $11::text[])`,
-        [
-          links.map((r) => r.id),
-          links.map((r) => clean(r.l.target.targetPath)),
-          links.map((r) => clean(r.l.linkPath)),
-          links.map((r) => r.l.syntax),
-          links.map((r) => r.l.target.kind),
-          links.map((r) => clean(r.l.fragment)),
-          links.map((r) => r.l.fragmentKind),
-          links.map((r) => clean(r.l.fragmentKey)),
-          links.map((r) => clean(r.l.displayText)),
-          links.map((r) => r.l.line),
-          links.map((r) => clean(r.l.context)),
-        ],
-      );
-    }
-    await client.query(
-      `UPDATE pages_index p SET frontmatter = v.fm::jsonb, meta_version = $3
-         FROM unnest($1::text[], $2::text[]) AS v(id, fm) WHERE p.id = v.id`,
-      [classified.map((c) => c.page.id), classified.map((c) => frontmatterJson(c.frontmatter)), INDEX_META_VERSION],
-    );
-  });
+    });
+  }
 }
 
 /** A page of a batch: a document (its body is parsed) or a canvas (its cards are). */
@@ -487,13 +517,15 @@ export async function resolveLinks(space: string, scope: ResolveScope): Promise<
     if (changed.length > 0) {
       changed.sort((a, b) => Number(a.id) - Number(b.id)); // one lock order for every writer of these rows
       // A target deleted since the load gets NULL (the subquery), never an FK error; the next resolution marks it.
-      await query(
-        `UPDATE page_links l
-            SET kind = v.kind, target_path = v.target_path,
-                target_page_id = (SELECT t.id FROM pages_index t WHERE t.id = v.target_page_id)
-           FROM unnest($1::bigint[], $2::text[], $3::text[], $4::text[]) AS v(id, kind, target_path, target_page_id)
-          WHERE l.id = v.id`,
-        [changed.map((c) => c.id), changed.map((c) => c.kind), changed.map((c) => c.targetPath), changed.map((c) => c.targetPageId)],
+      await spaceTx(space, () =>
+        query(
+          `UPDATE page_links l
+              SET kind = v.kind, target_path = v.target_path,
+                  target_page_id = (SELECT t.id FROM pages_index t WHERE t.id = v.target_page_id)
+             FROM unnest($1::bigint[], $2::text[], $3::text[], $4::text[]) AS v(id, kind, target_path, target_page_id)
+            WHERE l.id = v.id`,
+          [changed.map((c) => c.id), changed.map((c) => c.kind), changed.map((c) => c.targetPath), changed.map((c) => c.targetPageId)],
+        ),
       );
     }
   }
@@ -503,20 +535,22 @@ export async function resolveLinks(space: string, scope: ResolveScope): Promise<
     scope === 'all'
       ? { sql: `l2.source_page_id IN (SELECT id FROM pages_index WHERE space_slug = $1)`, params: [space] as unknown[] }
       : { sql: `(l2.id = ANY($1::bigint[]) OR l2.target_page_id = ANY($2::text[]))`, params: [rows.map((r) => r.id), [...new Set(scope.targetIds ?? [])]] as unknown[] };
-  await query(
-    `UPDATE page_links l SET fragment_resolved = v.ok
-       FROM (
-         SELECT l2.id,
-                CASE
-                  WHEN l2.fragment_key IS NULL OR l2.target_page_id IS NULL OR l2.kind <> 'page' THEN NULL
-                  WHEN l2.fragment_kind = 'block' THEN EXISTS (SELECT 1 FROM page_blocks b WHERE b.page_id = l2.target_page_id AND lower(b.block_id) = l2.fragment_key)
-                  ELSE EXISTS (SELECT 1 FROM page_headings h WHERE h.page_id = l2.target_page_id AND h.slug = l2.fragment_key)
-                END AS ok
-           FROM page_links l2
-          WHERE ${fragmentScope.sql}
-       ) v
-      WHERE l.id = v.id AND l.fragment_resolved IS DISTINCT FROM v.ok`,
-    fragmentScope.params,
+  await spaceTx(space, () =>
+    query(
+      `UPDATE page_links l SET fragment_resolved = v.ok
+         FROM (
+           SELECT l2.id,
+                  CASE
+                    WHEN l2.fragment_key IS NULL OR l2.target_page_id IS NULL OR l2.kind <> 'page' THEN NULL
+                    WHEN l2.fragment_kind = 'block' THEN EXISTS (SELECT 1 FROM page_blocks b WHERE b.page_id = l2.target_page_id AND lower(b.block_id) = l2.fragment_key)
+                    ELSE EXISTS (SELECT 1 FROM page_headings h WHERE h.page_id = l2.target_page_id AND h.slug = l2.fragment_key)
+                  END AS ok
+             FROM page_links l2
+            WHERE ${fragmentScope.sql}
+         ) v
+        WHERE l.id = v.id AND l.fragment_resolved IS DISTINCT FROM v.ok`,
+      fragmentScope.params,
+    ),
   );
 
   await notifyIndexResolved(space);

@@ -26,6 +26,7 @@ import type { FastifyInstance } from 'fastify';
 import { rowMoveTargetSchema, tableColumnSchema, tableViewLayoutSchema, tableViewSchema, tableFilterRuleSchema, type TableCellValue } from '../../shared/contracts.js';
 import * as gitSync from '../gitSync.js';
 import * as session from '../auth/session.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import * as service from './service.js';
 import { badRequest } from '../errors.js';
 import { parseBody, queryString } from '../validate.js';
@@ -134,15 +135,16 @@ async function requireTableRole(request: Parameters<typeof session.requirePageRo
 }
 
 export function registerTableRoutes(app: FastifyInstance): void {
+  const tableRoute = clusterRoute({ kind: 'table', param: 'pageId' }, 'member');
   // --- Read -----------------------------------------------------------
 
-  app.get('/api/tables/:pageId', async (request) => {
+  app.get('/api/tables/:pageId', tableRoute, async (request) => {
     const { pageId } = request.params as { pageId: string };
     await requireTableRole(request, pageId, 'viewer');
     return service.getTableSnapshot(pageId);
   });
 
-  app.get('/api/tables/:pageId/rows', async (request) => {
+  app.get('/api/tables/:pageId/rows', tableRoute, async (request) => {
     const { pageId } = request.params as { pageId: string };
     await requireTableRole(request, pageId, 'viewer');
     const view = queryString(request.query, 'view') || undefined;
@@ -158,7 +160,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return service.queryRows(pageId, { view, q, filter, sort, limit, offset, ctx: { currentUser: request.authUser?.username ?? undefined } });
   });
 
-  app.get('/api/tables/:pageId/export', async (request, reply) => {
+  app.get('/api/tables/:pageId/export', tableRoute, async (request, reply) => {
     const { pageId } = request.params as { pageId: string };
     await requireTableRole(request, pageId, 'viewer');
     const format = queryString(request.query, 'format') || 'csv';
@@ -177,7 +179,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
 
   // --- Rows -------------------------------------------------------------
 
-  app.post('/api/tables/:pageId/rows', async (request, reply) => {
+  app.post('/api/tables/:pageId/rows', tableRoute, async (request, reply) => {
     const { pageId } = request.params as { pageId: string };
     const body = parseBody(insertRowsBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -189,7 +191,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.patch('/api/tables/:pageId/rows/:rowId', async (request) => {
+  app.patch('/api/tables/:pageId/rows/:rowId', tableRoute, async (request) => {
     const { pageId, rowId } = request.params as { pageId: string; rowId: string };
     const body = parseBody(updateRowBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -202,7 +204,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return row;
   });
 
-  app.delete('/api/tables/:pageId/rows/:rowId', async (request) => {
+  app.delete('/api/tables/:pageId/rows/:rowId', tableRoute, async (request) => {
     const { pageId, rowId } = request.params as { pageId: string; rowId: string };
     const entry = await requireTableRole(request, pageId, 'editor');
     session.requireWriteScope(request);
@@ -212,7 +214,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
-  app.post('/api/tables/:pageId/rows/bulk', async (request) => {
+  app.post('/api/tables/:pageId/rows/bulk', tableRoute, async (request) => {
     const { pageId } = request.params as { pageId: string };
     const body = parseBody(bulkRowsBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -225,7 +227,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
 
   // --- Columns ------------------------------------------------------------
 
-  app.post('/api/tables/:pageId/columns', async (request, reply) => {
+  app.post('/api/tables/:pageId/columns', tableRoute, async (request, reply) => {
     const { pageId } = request.params as { pageId: string };
     const body = parseBody(newColumnBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -237,7 +239,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return column;
   });
 
-  app.patch('/api/tables/:pageId/columns/:colId', async (request) => {
+  app.patch('/api/tables/:pageId/columns/:colId', tableRoute, async (request) => {
     const { pageId, colId } = request.params as { pageId: string; colId: string };
     const body = parseBody(updateColumnBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -248,7 +250,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.delete('/api/tables/:pageId/columns/:colId', async (request) => {
+  app.delete('/api/tables/:pageId/columns/:colId', tableRoute, async (request) => {
     const { pageId, colId } = request.params as { pageId: string; colId: string };
     const entry = await requireTableRole(request, pageId, 'editor');
     session.requireWriteScope(request);
@@ -260,7 +262,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
 
   // --- Views ----------------------------------------------------------------
 
-  app.post('/api/tables/:pageId/views', async (request, reply) => {
+  app.post('/api/tables/:pageId/views', tableRoute, async (request, reply) => {
     const { pageId } = request.params as { pageId: string };
     const body = parseBody(newViewBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -272,7 +274,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return view;
   });
 
-  app.patch('/api/tables/:pageId/views/:viewId', async (request) => {
+  app.patch('/api/tables/:pageId/views/:viewId', tableRoute, async (request) => {
     const { pageId, viewId } = request.params as { pageId: string; viewId: string };
     const body = parseBody(updateViewBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -283,7 +285,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return view;
   });
 
-  app.delete('/api/tables/:pageId/views/:viewId', async (request) => {
+  app.delete('/api/tables/:pageId/views/:viewId', tableRoute, async (request) => {
     const { pageId, viewId } = request.params as { pageId: string; viewId: string };
     const entry = await requireTableRole(request, pageId, 'editor');
     session.requireWriteScope(request);
@@ -295,7 +297,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
 
   // --- Import / infer -------------------------------------------------------
 
-  app.post('/api/tables/:pageId/import', async (request) => {
+  app.post('/api/tables/:pageId/import', tableRoute, async (request) => {
     const { pageId } = request.params as { pageId: string };
     const body = parseBody(importBodySchema, request.body);
     const entry = await requireTableRole(request, pageId, 'editor');
@@ -306,7 +308,7 @@ export function registerTableRoutes(app: FastifyInstance): void {
     return result;
   });
 
-  app.post('/api/tables/:pageId/infer', async (request) => {
+  app.post('/api/tables/:pageId/infer', tableRoute, async (request) => {
     const { pageId } = request.params as { pageId: string };
     const body = parseBody(inferBodySchema, request.body);
     await requireTableRole(request, pageId, 'editor');

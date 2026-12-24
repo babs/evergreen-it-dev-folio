@@ -9,10 +9,113 @@ import type { Client, Pool } from 'pg';
 import { ulid } from 'ulidx';
 import { migrateOnClient } from '../../db/migrate.js';
 import { BOOT_LOCK_ID_SQL, BOOT_LOCK_KEY, withBootLock } from '../bootLock.js';
-import type { ClusterConfig } from './config.js';
+import type { ClusterConfig, ClusterMode } from './config.js';
 import type { ClusterRuntime, HeldLease } from './index.js';
 import { PodRegistry } from './registry.js';
-import { compareClusterVersion, compareSchemaFloor, isSuperseded, isUndefinedTable, podVersion, readAppliedFloor, readLivePods, type ClusterVersion, type Queryable } from './version.js';
+import { compareClusterVersion, compareSchemaFloor, isSuperseded, isUndefinedTable, olderPodsBlockMigrations, podVersion, readAppliedFloor, readLivePods, type ClusterVersion, type Queryable } from './version.js';
+
+export interface ClusterSchemaCaps {
+  hasClusterPods: boolean;
+  hasClusterMode: boolean;
+  hasInstanceLease: boolean;
+  hasSpaceOwners: boolean;
+}
+
+/** Inspects cluster table/column availability in the active schema without triggering PG tx aborts on pre-085 schemas. */
+export async function readClusterSchemaCaps(client: Queryable): Promise<ClusterSchemaCaps> {
+  const { rows } = await client.query<{
+    has_cluster_pods: boolean;
+    has_cluster_mode: boolean;
+    has_instance_lease: boolean;
+    has_space_owners: boolean;
+  }>(
+    `SELECT
+       EXISTS (SELECT 1 FROM information_schema.tables  WHERE table_schema = current_schema() AND table_name = 'cluster_pods') AS has_cluster_pods,
+       EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'cluster_pods' AND column_name = 'cluster_mode') AS has_cluster_mode,
+       EXISTS (SELECT 1 FROM information_schema.tables  WHERE table_schema = current_schema() AND table_name = 'cluster_instance_lease') AS has_instance_lease,
+       EXISTS (SELECT 1 FROM information_schema.tables  WHERE table_schema = current_schema() AND table_name = 'space_owners') AS has_space_owners`,
+  );
+  const r = rows[0]!;
+  return {
+    hasClusterPods: r.has_cluster_pods,
+    hasClusterMode: r.has_cluster_mode,
+    hasInstanceLease: r.has_instance_lease,
+    hasSpaceOwners: r.has_space_owners,
+  };
+}
+
+/**
+ * Symmetric mode-coexistence check: refuses mixing hot-standby and active-active pods in either direction.
+ * Never filters out draining pods, and checks cluster_instance_lease even if its holder's cluster_pods heartbeat expired.
+ */
+export async function assertNoConflictingClusterMode(
+  client: Queryable,
+  myMode: ClusterMode,
+  myPodId: string | null,
+  caps?: ClusterSchemaCaps,
+): Promise<void> {
+  if (myMode === 'off') return;
+  const schema = caps ?? (await readClusterSchemaCaps(client));
+
+  if (myMode === 'active-active') {
+    if (schema.hasInstanceLease) {
+      const { rows } = await client.query<{ holder_pod_id: string }>(
+        `SELECT holder_pod_id FROM cluster_instance_lease
+          WHERE id = 1 AND holder_pod_id IS NOT NULL AND lease_until > now()
+          LIMIT 1`,
+      );
+      if (rows.length > 0) {
+        throw new Error('cannot start active-active while a Stage 2 instance lease is still live; stop all pods first');
+      }
+    }
+    if (schema.hasClusterPods && !schema.hasClusterMode) {
+      const { rows } = await client.query<{ id: string }>(
+        `SELECT id FROM cluster_pods
+          WHERE id IS DISTINCT FROM $1 AND lease_until > now() AND fenced_at IS NULL
+          LIMIT 1`,
+        [myPodId],
+      );
+      if (rows.length > 0) {
+        throw new Error('cannot start active-active while pre-085 pods are live; stop all pods first or upgrade in hot-standby mode first');
+      }
+    } else if (schema.hasClusterPods && schema.hasClusterMode) {
+      const { rows } = await client.query<{ id: string; cluster_mode: string }>(
+        `SELECT id, cluster_mode FROM cluster_pods
+          WHERE id IS DISTINCT FROM $1 AND lease_until > now() AND fenced_at IS NULL AND cluster_mode <> 'active-active'
+          LIMIT 1`,
+        [myPodId],
+      );
+      if (rows.length > 0) {
+        throw new Error(`cannot run active-active while a live ${rows[0]!.cluster_mode} pod exists; stop all pods before switching cluster mode`);
+      }
+    }
+    return;
+  }
+
+  // hot-standby: Path A pre-085 skips cluster_mode and space_owners; post-085 refuses active-active pods and live space_owners.
+  if (schema.hasClusterPods && schema.hasClusterMode) {
+    const { rows } = await client.query<{ id: string; cluster_mode: string }>(
+      `SELECT id, cluster_mode FROM cluster_pods
+        WHERE id IS DISTINCT FROM $1 AND lease_until > now() AND fenced_at IS NULL AND cluster_mode <> 'hot-standby'
+        LIMIT 1`,
+      [myPodId],
+    );
+    if (rows.length > 0) {
+      throw new Error(`cannot run hot-standby while a live ${rows[0]!.cluster_mode} pod exists; stop all pods before switching cluster mode`);
+    }
+  }
+  if (schema.hasSpaceOwners && schema.hasClusterPods) {
+    const { rows } = await client.query<{ space_slug: string }>(
+      `SELECT o.space_slug FROM space_owners o
+         JOIN cluster_pods p ON p.id = o.pod_id
+        WHERE p.lease_until > now() AND p.fenced_at IS NULL
+        LIMIT 1`,
+    );
+    if (rows.length > 0) {
+      throw new Error('cannot run hot-standby while a live pod holds a space_owners lease; stop all pods before switching cluster mode');
+    }
+  }
+}
 
 export type PodState = 'starting' | 'standby' | 'acquiring' | 'active' | 'draining' | 'outdated' | 'fenced' | 'stopped';
 export const LEASE_HOLDING_STATES: ReadonlySet<PodState> = new Set(['acquiring', 'active', 'draining']);
@@ -115,6 +218,10 @@ export class ClusterCoordinator implements ClusterRuntime {
     return { podId: this.podId, term: this.term, generation: this.generation };
   }
 
+  getHeldPodLease(): HeldLease | null {
+    return this.getHeldLease();
+  }
+
   /** Test and probe hook: milliseconds left before the local deadline (0 when not holding). */
   deadlineRemainingMs(): number {
     return Math.max(0, this.localDeadlineMs - performance.now());
@@ -187,14 +294,29 @@ export class ClusterCoordinator implements ClusterRuntime {
 
   /** Inserts this pod's row (or revives it) and tells the others a version registered. False when cluster_pods does not exist yet. */
   async registerPod(): Promise<boolean> {
+    const caps = await readClusterSchemaCaps(this.qq);
+    if (!caps.hasClusterPods) return false;
+    // Refuse conflicting cluster mode BEFORE writing a live row into cluster_pods.
+    await assertNoConflictingClusterMode(this.qq, this.cfg.mode, this.podId, caps);
     try {
-      await this.q(
-        `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until)
-         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
-         ON CONFLICT (id) DO UPDATE SET lease_until = EXCLUDED.lease_until, draining = false, fenced_at = NULL,
-           code_version = EXCLUDED.code_version, migration_count = EXCLUDED.migration_count, max_migration = EXCLUDED.max_migration`,
-        [this.podId, this.opts.me.codeVersion, this.opts.me.migrationCount, this.opts.me.maxMigration, secs(this.cfg.leaseTtlMs)],
-      );
+      if (caps.hasClusterMode) {
+        await this.q(
+          `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until, cluster_mode)
+           VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6)
+           ON CONFLICT (id) DO UPDATE SET lease_until = EXCLUDED.lease_until, draining = false, fenced_at = NULL,
+             cluster_mode = EXCLUDED.cluster_mode,
+             code_version = EXCLUDED.code_version, migration_count = EXCLUDED.migration_count, max_migration = EXCLUDED.max_migration`,
+          [this.podId, this.opts.me.codeVersion, this.opts.me.migrationCount, this.opts.me.maxMigration, secs(this.cfg.leaseTtlMs), this.cfg.mode],
+        );
+      } else {
+        await this.q(
+          `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until)
+           VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+           ON CONFLICT (id) DO UPDATE SET lease_until = EXCLUDED.lease_until, draining = false, fenced_at = NULL,
+             code_version = EXCLUDED.code_version, migration_count = EXCLUDED.migration_count, max_migration = EXCLUDED.max_migration`,
+          [this.podId, this.opts.me.codeVersion, this.opts.me.migrationCount, this.opts.me.maxMigration, secs(this.cfg.leaseTtlMs)],
+        );
+      }
     } catch (err) {
       if (isUndefinedTable(err)) return false;
       throw err;
@@ -241,7 +363,7 @@ export class ClusterCoordinator implements ClusterRuntime {
         if (performance.now() >= deadline) throw err;
       }
       if (performance.now() >= deadline) {
-        await this.deregister();
+        await this.stopNotHolding();
         throw new Error('[cluster] an older pod still holds the instance lease past the wait budget; refusing to migrate under it');
       }
       await sleep(250);
@@ -377,10 +499,30 @@ export class ClusterCoordinator implements ClusterRuntime {
       if (cmp > 0) return { kind: 'migrate' as const };
       const live = await readLivePods(client, this.podId);
       if (live.some((p) => compareClusterVersion(podVersion(p), this.opts.me) > 0)) return { kind: 'outdated' as const };
+      const caps = await readClusterSchemaCaps(client);
+      try {
+        await assertNoConflictingClusterMode(client, this.cfg.mode, this.podId, caps);
+      } catch (err) {
+        return { kind: 'mode_conflict' as const, message: err instanceof Error ? err.message : String(err) };
+      }
       // Only the lease row decides ownership. A separate heartbeat can expire before a concurrent renewal commits.
+      const termExpr = caps.hasSpaceOwners
+        ? `GREATEST(
+             cluster_instance_lease.term,
+             COALESCE((SELECT MAX(term) FROM space_owners), 0),
+             COALESCE((SELECT MAX(lease_term) FROM page_file_generations), 0),
+             COALESCE((SELECT MAX(lease_term) FROM page_inflight_writes), 0),
+             COALESCE((SELECT MAX(lease_term) FROM cluster_accepted_hashes), 0)
+           ) + 1`
+        : `GREATEST(
+             cluster_instance_lease.term,
+             COALESCE((SELECT MAX(lease_term) FROM page_file_generations), 0),
+             COALESCE((SELECT MAX(lease_term) FROM page_inflight_writes), 0),
+             COALESCE((SELECT MAX(lease_term) FROM cluster_accepted_hashes), 0)
+           ) + 1`;
       const r = await client.query<{ term: string }>(
         `UPDATE cluster_instance_lease
-            SET holder_pod_id = $1, term = term + 1, acquired_at = now(),
+            SET holder_pod_id = $1, term = ${termExpr}, acquired_at = now(),
                 lease_until = now() + make_interval(secs => $2), released_at = NULL
           WHERE id = 1
             AND (holder_pod_id IS NULL OR lease_until <= now())
@@ -389,6 +531,10 @@ export class ClusterCoordinator implements ClusterRuntime {
       );
       return r.rows[0] ? { kind: 'claimed' as const, term: BigInt(r.rows[0].term) } : { kind: 'held' as const };
     });
+    if (outcome.kind === 'mode_conflict') {
+      this.log(`[cluster] aborting claim: ${outcome.message}`);
+      return;
+    }
     if (outcome.kind === 'outdated') {
       if (this.state === 'standby') this.enterOutdated('the schema or a live pod is newer');
       return;
@@ -559,6 +705,11 @@ export class ClusterCoordinator implements ClusterRuntime {
     return p;
   }
 
+  /** Stops timers, awaits in-flight renew, deregisters the pod row, and drops the lease client on a refused boot. */
+  async abortBoot(): Promise<void> {
+    await this.stopNotHolding();
+  }
+
   private async stopNotHolding(): Promise<void> {
     this.stopped = true;
     this.clearTimers();
@@ -674,6 +825,9 @@ export interface BootMigrationOptions {
   syncEnvProviders: () => Promise<void>;
   budgetMs: number;
   retryDelayMs?: number;
+  mode?: ClusterMode;
+  /** Boot-only cleanup (e.g. coordinator.abortBoot()) on refusal; NEVER pass to hooks.runMigrations (recoverMigrations). */
+  onRefuse?: () => Promise<void>;
 }
 
 /**
@@ -683,36 +837,48 @@ export interface BootMigrationOptions {
  */
 export async function runClusterBootMigrations(o: BootMigrationOptions): Promise<BootMigrationResult> {
   const deadline = performance.now() + o.budgetMs;
-  for (;;) {
-    const r = await withBootLock(o.pool, async (signal, client) => {
-      const floor = await readAppliedFloor(client);
-      if (compareSchemaFloor(o.me, floor) < 0) return 'hard_outdated' as const;
-      const self = o.selfPodId();
-      const live = await readLivePods(client, self);
-      if (live.some((p) => compareClusterVersion(podVersion(p), o.me) > 0)) return 'superseded' as const;
-      try {
-        const { rows } = await client.query<{ holder_pod_id: string | null; code_version: string | null; migration_count: number | null; max_migration: string | null }>(
-          `SELECT l.holder_pod_id, p.code_version, p.migration_count, p.max_migration
-             FROM cluster_instance_lease l LEFT JOIN cluster_pods p ON p.id = l.holder_pod_id
-            WHERE l.id = 1 AND l.holder_pod_id IS NOT NULL AND l.holder_pod_id IS DISTINCT FROM $1 AND l.lease_until > now()`,
-          [self],
-        );
-        const h = rows[0];
-        if (h && (h.code_version === null || compareClusterVersion({ codeVersion: h.code_version, migrationCount: h.migration_count!, maxMigration: h.max_migration! }, o.me) < 0)) {
-          return 'retry' as const; // an older leader claimed just before we took the lock: let it step down first
+  const mode: ClusterMode = o.mode ?? 'hot-standby';
+  try {
+    for (;;) {
+      const r = await withBootLock(o.pool, async (signal, client) => {
+        const self = o.selfPodId();
+        await assertNoConflictingClusterMode(client, mode, self);
+        const floor = await readAppliedFloor(client);
+        if (compareSchemaFloor(o.me, floor) < 0) return 'hard_outdated' as const;
+        const live = await readLivePods(client, self);
+        if (live.some((p) => compareClusterVersion(podVersion(p), o.me) > 0)) return 'superseded' as const;
+        try {
+          const { rows } = await client.query<{ holder_pod_id: string | null; code_version: string | null; migration_count: number | null; max_migration: string | null }>(
+            `SELECT l.holder_pod_id, p.code_version, p.migration_count, p.max_migration
+               FROM cluster_instance_lease l LEFT JOIN cluster_pods p ON p.id = l.holder_pod_id
+              WHERE l.id = 1 AND l.holder_pod_id IS NOT NULL AND l.holder_pod_id IS DISTINCT FROM $1 AND l.lease_until > now()`,
+            [self],
+          );
+          const h = rows[0];
+          if (h && (h.code_version === null || compareClusterVersion({ codeVersion: h.code_version, migrationCount: h.migration_count!, maxMigration: h.max_migration! }, o.me) < 0)) {
+            return 'retry' as const; // an older leader claimed just before we took the lock: let it step down first
+          }
+        } catch (err) {
+          if (!isUndefinedTable(err)) throw err;
         }
-      } catch (err) {
-        if (!isUndefinedTable(err)) throw err;
-      }
-      await migrateOnClient(client, signal);
-      signal.throwIfAborted();
-      if (o.secretFingerprint) await upsertSecretFingerprint(client, o.secretFingerprint, self);
-      await o.syncEnvProviders();
-      return 'applied' as const;
-    });
-    if (r !== 'retry') return r;
-    if (performance.now() >= deadline) throw new Error('[cluster] an older pod kept the instance lease past the migration budget');
-    await sleep(o.retryDelayMs ?? 500);
+        // The boot lock blocks new claims, not the ones an older pod already holds: it drains them first.
+        if (mode === 'active-active' && (await olderPodsBlockMigrations(client, o.me, self))) return 'retry' as const;
+        await migrateOnClient(client, signal);
+        signal.throwIfAborted();
+        if (self && (mode === 'hot-standby' || mode === 'active-active')) {
+          await client.query(`UPDATE cluster_pods SET cluster_mode = $2 WHERE id = $1`, [self, mode]).catch(() => undefined);
+        }
+        if (o.secretFingerprint) await upsertSecretFingerprint(client, o.secretFingerprint, self);
+        await o.syncEnvProviders();
+        return 'applied' as const;
+      });
+      if (r !== 'retry') return r;
+      if (performance.now() >= deadline) throw new Error('[cluster] an older pod kept its lease or its spaces past the migration budget');
+      await sleep(o.retryDelayMs ?? 500);
+    }
+  } catch (err) {
+    if (o.onRefuse) await o.onRefuse().catch(() => undefined);
+    throw err;
   }
 }
 

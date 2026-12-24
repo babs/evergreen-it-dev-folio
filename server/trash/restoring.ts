@@ -3,17 +3,23 @@
  * first file moves and removed with the trash row, so that an interrupted restore keeps the access rules: every scan
  * reads it (storage.ts) and the next start settles it (service.ts settlePendingRestores).
  *
+ * Everything that moves goes through spaceFs, so in active-active only the pod that owns the space can settle its items.
+ * Only the question "is it there" is asked directly: it must be answerable for a purge, which owns no space, and after
+ * ownership was lost.
+ *
  * Imports no storage.ts: storage.ts imports this module.
  */
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { isInsideOwnRepo } from '../repoBoundary.js';
-import { query, queryOne, withTransaction } from '../db/pool.js';
+import * as spaceFs from '../cluster/spaceFs.js';
+import { spaceTx } from '../cluster/spaceTx.js';
+import { query, queryOne } from '../db/pool.js';
 import * as propsSidecar from '../propsSidecar.js';
 import { REPOS_DIR } from '../reposDir.js';
 import type { PageAccessRule } from '../storage.js';
 import { cleanupEmptyTrashDirs, getTrashRoot } from './paths.js';
-import { withRestoreLock } from './restoreLock.js';
+import { withRestoreLock, type RestoreLock } from './restoreLock.js';
 
 export interface RestoringRule extends PageAccessRule {
   pageId: string;
@@ -40,7 +46,7 @@ export interface RestoringMarker {
   /** The children directory: trash path (relative to the trash root) and destination (relative to data/repos). */
   childDir?: { from: string; to: string };
   sidecars?: Array<{ path: string; content: string }>;
-  /** Space items: the spaces row, members and rules are committed. */
+  /** Space items: the space is live, with its members and rules. Before that its row is a hidden reservation (`creating`). */
   committed?: boolean;
 }
 
@@ -73,9 +79,12 @@ export async function pendingRows(space: string): Promise<RestoringRow[]> {
   return (await query<RestoringRow>(`${SELECT} AND restoring->>'space' = $1 ORDER BY deleted_at`, [space])).map(checked);
 }
 
-/** Every marked item, unchecked: each one is validated when it is settled. */
-export async function pendingItems(): Promise<Array<{ id: string; trash_path: string; kind: string }>> {
-  return query(`SELECT id, trash_path, kind FROM trash_items WHERE restoring IS NOT NULL ORDER BY deleted_at`);
+/** Every marked item (of one space when named), unchecked: each one is validated when it is settled. */
+export async function pendingItems(space?: string): Promise<Array<{ id: string; trash_path: string; kind: string }>> {
+  return query(
+    `SELECT id, trash_path, kind FROM trash_items WHERE restoring IS NOT NULL AND ($1::text IS NULL OR restoring->>'space' = $1) ORDER BY deleted_at`,
+    [space ?? null],
+  );
 }
 
 export async function pendingRow(id: string): Promise<RestoringRow | undefined> {
@@ -84,7 +93,7 @@ export async function pendingRow(id: string): Promise<RestoringRow | undefined> 
 }
 
 /** False only for a confirmed absence: any other error is thrown, so nothing is decided on an unreadable disk. */
-async function exists(abs: string): Promise<boolean> {
+export async function exists(abs: string): Promise<boolean> {
   try {
     await fs.lstat(abs);
     return true;
@@ -110,21 +119,24 @@ export async function stateOf(row: RestoringRow): Promise<RestoreState> {
   return (await exists(reposPath(row.restoring.item))) ? 'arrived' : 'gone';
 }
 
-/** Removes the rules this restore inserted, except those of a page that is indexed, and clears the marker, in one transaction. */
-async function forget(row: RestoringRow): Promise<void> {
-  await withTransaction(async (client) => {
-    await client.query('DELETE FROM page_access a WHERE a.page_id = ANY($1::text[]) AND NOT EXISTS (SELECT 1 FROM pages_index p WHERE p.id = a.page_id)', [
+/** Removes the rules this restore inserted, except those of a page that is indexed, and a space's reservation, and clears the marker, in one transaction. */
+export async function forget(row: RestoringRow, lock: RestoreLock): Promise<void> {
+  lock.assertHeld();
+  await spaceTx(row.restoring.space, async () => {
+    await query('DELETE FROM page_access a WHERE a.page_id = ANY($1::text[]) AND NOT EXISTS (SELECT 1 FROM pages_index p WHERE p.id = a.page_id)', [
       row.restoring.inserted,
     ]);
-    await client.query('UPDATE trash_items SET restoring = NULL WHERE id = $1', [row.id]);
+    if (row.kind === 'space') await query(`DELETE FROM spaces WHERE slug = $1 AND creating AND origin = 'restore'`, [row.restoring.space]);
+    await query('UPDATE trash_items SET restoring = NULL WHERE id = $1', [row.id]);
   });
 }
 
 /** Gives back the empty directories of a space restore that moved nothing in: rmdir only, never content. */
-async function releaseReservation(marker: RestoringMarker): Promise<void> {
+async function releaseReservation(marker: RestoringMarker, lock: RestoreLock): Promise<void> {
   const repo = path.join(REPOS_DIR, marker.space);
   for (let dir = reposPath(marker.item); dir === repo || dir.startsWith(repo + path.sep); dir = path.dirname(dir)) {
-    await fs.rmdir(dir).catch(() => undefined);
+    lock.assertHeld();
+    await spaceFs.rmdir(dir).catch(() => undefined);
   }
 }
 
@@ -142,44 +154,47 @@ export async function writeSidecars(marker: RestoringMarker): Promise<void> {
 }
 
 /** Moves the main content of a page item back to the trash; `conflict` when that is impossible. */
-async function takeBack(row: RestoringRow): Promise<SettleOutcome> {
+async function takeBack(row: RestoringRow, lock: RestoreLock): Promise<SettleOutcome> {
   const main = trashPathAbs(row.trash_path);
   if (await exists(main)) return 'conflict';
   try {
     await fs.mkdir(path.dirname(main), { recursive: true });
-    await fs.rename(reposPath(row.restoring.item), main);
+    lock.assertHeld();
+    await spaceFs.rename(reposPath(row.restoring.item), main, { assertLock: lock.assertHeld });
   } catch (err) {
     // eslint-disable-next-line no-console
     console.error(`[trash] could not move ${row.restoring.item} back to the trash:`, err);
     return 'conflict';
   }
-  await forget(row);
+  await forget(row, lock);
   return 'undone';
 }
 
-async function settleLocked(row: RestoringRow): Promise<SettleOutcome> {
+async function settleLocked(row: RestoringRow, lock: RestoreLock): Promise<SettleOutcome> {
   const marker = row.restoring;
   const state = await stateOf(row);
   if (row.kind === 'space') {
     if (marker.committed) return state === 'gone' ? 'gone' : 'arrived';
     // A space of that slug that this restore did not register: leave everything as it is.
-    if (await queryOne('SELECT 1 FROM spaces WHERE slug = $1', [marker.space])) return 'conflict';
+    if (await queryOne(`SELECT 1 FROM spaces WHERE slug = $1 AND NOT (creating AND origin = 'restore')`, [marker.space])) return 'conflict';
+    lock.assertHeld();
     if (state === 'gone') {
-      await releaseReservation(marker);
+      await releaseReservation(marker, lock);
       return 'gone';
     }
     if (state === 'arrived') {
       const back = trashPathAbs(row.trash_path);
       await fs.mkdir(path.dirname(back), { recursive: true });
-      await fs.rename(reposPath(marker.item), back);
+      lock.assertHeld();
+      await spaceFs.rename(reposPath(marker.item), back, { assertLock: lock.assertHeld });
     }
-    await releaseReservation(marker);
-    await forget(row);
+    await releaseReservation(marker, lock);
+    await forget(row, lock);
     return 'undone';
   }
   // Nothing moved; a file somebody else put at the destination is not ours to touch.
   if (state === 'untouched') {
-    await forget(row);
+    await forget(row, lock);
     return 'undone';
   }
   if (state === 'gone') return 'gone';
@@ -188,25 +203,45 @@ async function settleLocked(row: RestoringRow): Promise<SettleOutcome> {
     if (await exists(from)) {
       const to = reposPath(marker.childDir.to);
       // Never overwrite, never through a link out of the space: the item goes back to the trash as a whole, to be restored under a free name.
-      if ((await exists(to)) || !(await isInsideOwnRepo(to))) return takeBack(row);
-      await fs.mkdir(path.dirname(to), { recursive: true });
-      await fs.rename(from, to);
+      if ((await exists(to)) || !(await isInsideOwnRepo(to))) return takeBack(row, lock);
+      await spaceFs.mkdir(path.dirname(to), { recursive: true });
+      lock.assertHeld();
+      await spaceFs.rename(from, to, { assertLock: lock.assertHeld });
     }
   }
   await writeSidecars(marker);
   return 'arrived';
 }
 
+/**
+ * Moves what an unfinished restore of a page item placed back to the trash, for whoever gives it up. A file at the
+ * destination is this restore's only when the trash no longer has it. The children go first: stopped in between, the
+ * item still counts as arrived and can be settled. True = something moved. The marker stays (forget).
+ */
+export async function moveBack(row: RestoringRow, lock: RestoreLock): Promise<boolean> {
+  const { item, childDir } = row.restoring;
+  let moved = false;
+  for (const { from, to } of [...(childDir ? [childDir] : []), { from: row.trash_path, to: item }]) {
+    const back = trashPathAbs(from);
+    if ((await exists(back)) || !(await exists(reposPath(to)))) continue;
+    await fs.mkdir(path.dirname(back), { recursive: true });
+    lock.assertHeld();
+    await spaceFs.rename(reposPath(to), back, { assertLock: lock.assertHeld });
+    moved = true;
+  }
+  return moved;
+}
+
 /** settleRestore for a caller that holds the item's restore lock already. */
-export async function settleHeld(id: string): Promise<SettleOutcome> {
+export async function settleHeld(id: string, lock: RestoreLock): Promise<SettleOutcome> {
   const row = await pendingRow(id);
   // Gone meanwhile: somebody else completed or undid it.
-  return row ? settleLocked(row) : 'undone';
+  return row ? settleLocked(row, lock) : 'undone';
 }
 
 /** Brings the disk and the database of one marked item to a consistent step. Idempotent. */
 export async function settleRestore(id: string): Promise<SettleOutcome> {
-  return withRestoreLock<SettleOutcome>(id, () => 'busy', () => settleHeld(id));
+  return withRestoreLock<SettleOutcome>(id, () => 'busy', (lock) => settleHeld(id, lock));
 }
 
 /** Whether the page file at `rel` needs its rule from the marker no more. */
@@ -253,7 +288,7 @@ export async function completeRestore(id: string, ignored: (rel: string) => bool
     [marker.inserted, marker.space],
   );
   if (!blocked) {
-    await query('DELETE FROM trash_items WHERE id = $1', [row.id]);
+    await spaceTx(marker.space, () => query('DELETE FROM trash_items WHERE id = $1 AND restoring IS NOT NULL', [row.id]));
     await cleanupEmptyTrashDirs(path.dirname(trashPathAbs(row.trash_path)));
     return;
   }

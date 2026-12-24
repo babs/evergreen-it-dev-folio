@@ -15,7 +15,6 @@
  *  - the attachments referenced ONLY by restricted pages (an attachment an open page also shows stays in git).
  * A space with no rule costs one indexed query.
  */
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { query } from './db/pool.js';
 import { childPrefixSql, closedPagesSql } from './access/roleSql.js';
@@ -27,7 +26,8 @@ import { trashedRefs } from './trash/closedFiles.js';
 import * as storage from './storage.js';
 import * as git from './git.js';
 import { isRestrictedPath, type RestrictedSet } from './git.js';
-import { renameRepoPath } from './cluster/lateWrite.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 
 type Kind = Parameters<typeof filesOfHiddenPagesOnly>[1][number]['kind'];
 
@@ -110,9 +110,12 @@ export async function restrictedSetForDir(dir: string): Promise<RestrictedSet | 
 // ---------------------------------------------------------------------------
 
 async function exists(abs: string): Promise<boolean> {
-  return fs.lstat(abs).then(
+  return spaceFs.lstat(abs).then(
     () => true,
-    () => false,
+    (err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return false;
+    },
   );
 }
 
@@ -152,11 +155,12 @@ export async function settleCollisions(space: string, dir: string, heldRoot: str
           continue;
         }
         await git.keepUnknownFile(dir, repoRel);
-        await fs.mkdir(path.dirname(path.join(dir, repoRel)), { recursive: true });
-        await renameRepoPath(heldFile, path.join(dir, repoRel));
+        await spaceFs.mkdir(path.dirname(path.join(dir, repoRel)), { recursive: true });
+        await spaceFs.rename(heldFile, path.join(dir, repoRel));
         kept.add(repoRel);
         recordAudit(null, 'git.restricted_kept', space, { path: repoRel, ...pushed });
       } catch (err) {
+        if (err instanceof SpaceOwnershipLostError) throw err;
         if (STUCK_CODES.has((err as NodeJS.ErrnoException).code ?? '')) await git.quarantineFile(dir, heldFile, repoRel, pushed);
         else failure ??= err; // may pass: the file stays set aside and the next settle tries again
       }
@@ -187,6 +191,7 @@ export async function readyToScan(space: string, scope?: { dirs?: readonly strin
   if (!(await git.hasHeldFiles(dir))) return true;
   if (!gitSpaceLockBusy(space)) {
     await withGitSpaceLock(space, () => settleLeftovers(space, dir)).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       // eslint-disable-next-line no-console
       console.error(`[scan] ${space}: could not settle the restricted files set aside by a sync:`, err);
     });

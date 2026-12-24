@@ -28,8 +28,9 @@ import {
 import * as storage from '../storage.js';
 import * as session from '../auth/session.js';
 import { applyAccessBulk } from '../access/routes.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { badRequest, conflict, forbidden, notFound, tooManyRequests } from '../errors.js';
-import { rateLimited, retryAfterSeconds } from '../rateLimit.js';
+import { checkClusterRateLimit } from '../rateLimit.js';
 import { isAgentPath } from '../agentPath.js';
 import * as pageAccess from '../pageAccess.js';
 import * as authStore from '../auth/store.js';
@@ -250,13 +251,15 @@ export async function decideAccessRequest(actor: User, id: string, body: DecideA
 // ---------------------------------------------------------------------------
 
 export function registerNotificationRoutes(app: FastifyInstance): void {
-  app.post('/api/access-requests', async (request, reply): Promise<CreateAccessRequestResponse> => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.post('/api/access-requests', noneRoute, async (request, reply): Promise<CreateAccessRequestResponse> => {
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
     const actor = request.authUser!;
     const { bucket, max, windowMs } = ACCESS_REQUEST_RATE;
-    if (rateLimited(bucket, actor.id, max, windowMs)) {
-      reply.header('Retry-After', String(retryAfterSeconds(bucket, actor.id, windowMs)));
+    const limit = await checkClusterRateLimit(bucket, actor.id, max, windowMs);
+    if (limit.limited) {
+      reply.header('Retry-After', String(limit.retryAfterSeconds));
       throw tooManyRequests('too many access requests, try again later');
     }
     const body = parseBody(createAccessRequestBodySchema, request.body);
@@ -265,24 +268,24 @@ export function registerNotificationRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
-  app.get('/api/pages/:id/access-request', async (request) => {
+  app.get('/api/pages/:id/access-request', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return getPageAccessRequestState();
   });
 
-  app.get('/api/notifications', async (request) => {
+  app.get('/api/notifications', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return listNotifications(request.authUser!);
   });
 
-  app.post('/api/notifications/read', async (request) => {
+  app.post('/api/notifications/read', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
     const body = parseBody(markNotificationsReadBodySchema, request.body);
     return markNotificationsRead(request.authUser!, body);
   });
 
-  app.post('/api/access-requests/:id/decision', async (request) => {
+  app.post('/api/access-requests/:id/decision', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     session.requireWriteScope(request);
     const { id } = request.params as { id: string };

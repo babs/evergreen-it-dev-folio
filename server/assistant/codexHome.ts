@@ -6,22 +6,42 @@
  * The content of `auth.json` (the ChatGPT tokens of one user) is the secret.
  * It lives encrypted in assistant_provider_credentials and exists on disk only
  * while a run or a login needs it: in a private directory (0700) under
- * data/assistant/codex-run, which is removed afterwards and at server boot.
+ * `resolveCodexRunRoot()`, which is removed afterwards and at server boot.
  * The CLI refreshes its tokens while it runs, so the file is read back and
  * stored again before the directory goes. One lock per user serialises the
  * runs of one person: a refresh token is single-use, and a run that started
  * from a stale copy would lose the refreshed one.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
+import * as cluster from '../cluster/index.js';
 import { REPOS_DIR } from '../storage.js';
 import { codexEnabled } from './providerFlags.js';
 
 const DATA_DIR = path.dirname(REPOS_DIR);
 export const CODEX_RUN_ROOT = path.join(DATA_DIR, 'assistant', 'codex-run');
+
+/**
+ * Active/active pods share `data/`, so per-run Codex directories live on pod-local
+ * storage (explicit `CODEX_RUN_ROOT` emptyDir, or a pod-scoped directory under
+ * `os.tmpdir()`) so one pod's boot cleanup never deletes another pod's active run.
+ */
+export function resolveCodexRunRoot(): string {
+  const configured = process.env.CODEX_RUN_ROOT?.trim();
+  if (configured) return configured;
+  const cfg = cluster.clusterConfig();
+  if (cfg?.mode === 'active-active' || process.env.FOLIO_CLUSTER_MODE === 'active-active') {
+    const scope = cfg?.advertiseAddr || process.env.FOLIO_CLUSTER_ADVERTISE_ADDR || os.hostname();
+    const tag = createHash('sha256').update(scope, 'utf8').digest('hex').slice(0, 12);
+    return path.join(os.tmpdir(), `folio-codex-run-${tag}`);
+  }
+  return CODEX_RUN_ROOT;
+}
 
 const AUTH_FILE = 'auth.json';
 const AUTH_JSON_MAX_BYTES = 64 * 1024;
@@ -148,7 +168,7 @@ export interface CodexRunDirs {
   tmp: string;
 }
 
-export async function createCodexRunDirs(base: string = CODEX_RUN_ROOT): Promise<CodexRunDirs> {
+export async function createCodexRunDirs(base: string = resolveCodexRunRoot()): Promise<CodexRunDirs> {
   await mkdir(base, { recursive: true, mode: 0o700 });
   await chmod(base, 0o700);
   const root = await mkdtemp(path.join(base, 'run-'));
@@ -163,7 +183,7 @@ export async function removeCodexRunDirs(dirs: Pick<CodexRunDirs, 'root'>): Prom
 }
 
 /** At server boot: a directory left behind by a crash may still hold an auth.json. */
-export async function cleanupCodexRunRoot(base: string = CODEX_RUN_ROOT): Promise<void> {
+export async function cleanupCodexRunRoot(base: string = resolveCodexRunRoot()): Promise<void> {
   await rm(base, { recursive: true, force: true }).catch((error) => {
     console.warn('[codex] could not remove leftover run directories:', error instanceof Error ? error.message : error);
   });

@@ -27,7 +27,6 @@
  * server/confluenceImport.test.ts.
  */
 import { randomUUID } from 'node:crypto';
-import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { z } from 'zod';
 import TurndownService from 'turndown';
@@ -62,9 +61,11 @@ import * as whiteboard from './confluenceWhiteboard.js';
 import { ConfluenceAddressError, confluenceFetch } from './confluenceFetch.js';
 import { badRequest, forbidden, notFound } from './errors.js';
 import { serverText } from './serverText.js';
-import { writeFileAtomic } from './atomicWrite.js';
-import { mkdirInRepo } from './repoBoundary.js';
+import { clusterRuntime, currentPodId, getHeldLease, isClusterMode } from './cluster/index.js';
 import * as lateWrite from './cluster/lateWrite.js';
+import { runWithSpaceContext, SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
+import { poolQuery, poolQueryOne } from './db/pool.js';
 
 // ---------------------------------------------------------------------------
 // Confluence REST types (only the fields we actually read)
@@ -289,7 +290,7 @@ const CONFLUENCE_MAP_FILE = '.confluence-map.json';
 
 export async function readConfluenceMap(spaceSlug: string): Promise<Record<string, string>> {
   // Propagate DB/lease errors (e.g. 57P01, pageSaving 503) so mergeConfluenceMap never overwrites the map with {}.
-  const raw = await lateWrite.readRepoTextFileOptional(path.join(storage.getSpaceDir(spaceSlug), CONFLUENCE_MAP_FILE));
+  const raw = await spaceFs.readTextFileOptional(path.join(storage.getSpaceDir(spaceSlug), CONFLUENCE_MAP_FILE));
   if (raw === undefined) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -307,7 +308,7 @@ export async function mergeConfluenceMap(spaceSlug: string, entries: Record<stri
   const current = await readConfluenceMap(spaceSlug);
   const merged = { ...current, ...entries };
   const sorted = Object.fromEntries(Object.entries(merged).sort(([a], [b]) => a.localeCompare(b)));
-  await writeFileAtomic(path.join(storage.getSpaceDir(spaceSlug), CONFLUENCE_MAP_FILE), JSON.stringify(sorted, null, 1) + '\n');
+  await spaceFs.writeFileAtomic(path.join(storage.getSpaceDir(spaceSlug), CONFLUENCE_MAP_FILE), JSON.stringify(sorted, null, 1) + '\n');
 }
 
 export function parseConfluenceUrl(pageUrl: string): ParsedConfluenceUrl {
@@ -2553,9 +2554,10 @@ export async function chooseRootBaseDir(
   const spaceDir = storage.getSpaceDir(spaceSlug);
   const exists = async (rel: string): Promise<boolean> => {
     try {
-      await fs.stat(path.join(spaceDir, rel));
+      await spaceFs.stat(path.join(spaceDir, rel));
       return true;
-    } catch {
+    } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       return false;
     }
   };
@@ -2588,28 +2590,97 @@ interface JobInternal extends ImportJob {
   boards: number;
 }
 
+const IMPORT_JOB_TTL_MS = 60 * 60 * 1000;
 const jobs = new Map<string, JobInternal>();
+// Serialize PG status writes per job id so an earlier in-flight update cannot overwrite a later status.
+const jobPersistChains = new Map<string, Promise<void>>();
 
-export function getJob(id: string): ImportJob | undefined {
-  const job = jobs.get(id);
-  if (!job) return undefined;
+function toPublicJob(job: JobInternal): ImportJob {
   const { userId: _userId, ...pub } = job;
   return pub;
 }
 
-export function getJobOwner(id: string): string | undefined {
-  return jobs.get(id)?.userId;
+async function persistJobToPg(job: JobInternal): Promise<void> {
+  if (!process.env.DATABASE_URL) return;
+  try {
+    await poolQuery(
+      `INSERT INTO cluster_import_jobs (id, user_id, pod_id, status, updated_at, expires_at)
+       VALUES ($1, $2, $3, $4::jsonb, now(), now() + ($5 || ' milliseconds')::interval)
+       ON CONFLICT (id) DO UPDATE
+         SET status = EXCLUDED.status,
+             pod_id = COALESCE(EXCLUDED.pod_id, cluster_import_jobs.pod_id),
+             updated_at = now(),
+             expires_at = EXCLUDED.expires_at`,
+      [job.id, job.userId, currentPodId(), JSON.stringify(toPublicJob(job)), String(IMPORT_JOB_TTL_MS)],
+    );
+  } catch (err) {
+    if (isClusterMode()) {
+      // eslint-disable-next-line no-console
+      console.warn(`[confluence-import] failed to persist import job ${job.id} to PostgreSQL: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+function enqueueJobPersist(job: JobInternal): void {
+  if (!process.env.DATABASE_URL) return;
+  const snapshot: JobInternal = { ...job, warnings: [...job.warnings] };
+  const prev = jobPersistChains.get(job.id) ?? Promise.resolve();
+  const next = prev.then(() => persistJobToPg(snapshot));
+  jobPersistChains.set(job.id, next);
+  void next.finally(() => {
+    if (jobPersistChains.get(job.id) === next) jobPersistChains.delete(job.id);
+  });
+}
+
+export async function getJob(id: string): Promise<ImportJob | undefined> {
+  const local = jobs.get(id);
+  if (local) return toPublicJob(local);
+  if (!process.env.DATABASE_URL) return undefined;
+  try {
+    const row = await poolQueryOne<{ status: ImportJob }>('SELECT status FROM cluster_import_jobs WHERE id = $1 AND expires_at > now()', [id]);
+    return row?.status;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function getJobOwner(id: string): Promise<string | undefined> {
+  const local = jobs.get(id);
+  if (local) return local.userId;
+  if (!process.env.DATABASE_URL) return undefined;
+  try {
+    const row = await poolQueryOne<{ user_id: string }>('SELECT user_id FROM cluster_import_jobs WHERE id = $1 AND expires_at > now()', [id]);
+    return row?.user_id;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The import works on after the request that started it: it stops when the account behind it has been deactivated. */
 async function assertImporterActive(jobId: string): Promise<void> {
-  const user = await authStore.findUserById(getJobOwner(jobId) ?? '');
+  const user = await authStore.findUserById((await getJobOwner(jobId)) ?? '');
   if (!user || user.disabled) throw forbidden('the account that started this import is deactivated');
 }
 
 function setJob(id: string, patch: Partial<JobInternal>): void {
   const current = jobs.get(id);
-  if (current) jobs.set(id, { ...current, ...patch });
+  if (!current) return;
+  const updated: JobInternal = { ...current, ...patch };
+  jobs.set(id, updated);
+  enqueueJobPersist(updated);
+}
+
+/** Test-only: waits for all queued PG job-status writes to finish. */
+export async function __flushImportJobPersistenceForTests(): Promise<void> {
+  while (jobPersistChains.size > 0) {
+    await Promise.all([...jobPersistChains.values()]);
+  }
+}
+
+/** Test-only: flushes PG persistence and clears the local in-memory cache to simulate polling from a peer pod. */
+export async function __clearImportJobCacheForTests(): Promise<void> {
+  await __flushImportJobPersistenceForTests();
+  jobs.clear();
 }
 
 export interface ResolvedTargetSpace {
@@ -2768,14 +2839,16 @@ export function startImportJob(source: ConfluenceSource, userId: string, editorI
   const id = randomUUID();
   const job: JobInternal = { id, userId, status: 'queued', total: 0, done: 0, currentTitle: null, error: null, targetSpace: source.targetSpace ?? null, warnings: [], boards: 0 };
   jobs.set(id, job);
-  void runImportJob(id, source, editorIdentity).catch((err) => {
+  enqueueJobPersist(job);
+  // Detached job must never inherit the HTTP request's ALS store; it enters a space context explicitly once spaceSlug is resolved.
+  void runWithSpaceContext({ kind: 'none' }, () => runImportJob(id, source, editorIdentity)).catch((err) => {
     // Belt-and-suspenders: runImportJob already catches internally and sets
     // status:'error', but if something throws BEFORE its own try/catch is
     // reached (e.g. a bug in this wiring), the job must not just hang at
     // 'queued' forever with no explanation.
     setJob(id, { status: 'error', error: sanitizeErrorMessage(err), errorCode: confluenceJobErrorCode(err) });
   });
-  return getJob(id)!;
+  return toPublicJob(job);
 }
 
 /** Never let a raw error (which could echo back request internals) leak the auth token — it's never IN the error text we construct ourselves, but a fetch()-level TypeError could in principle include the URL; Confluence REST paths never carry the token (it's header-only), so this is a defensive strip, not the primary guard. */
@@ -2855,41 +2928,49 @@ async function runWhiteboardImportJob(
   }
   setJob(jobId, { targetSpace: spaceSlug });
 
-  // Confluence links on the board -> app-absolute Folio links. App-absolute
-  // (not relative): an excalidraw element's `link` opens as a plain href from
-  // whatever page URL the viewer is on, so only `/s/<space>/p/<id>` is stable.
-  const priorMap = await readConfluenceMap(spaceSlug);
-  const entryByPath = new Map((await storage.listEntryMetadata(spaceSlug)).map((e) => [e.relPath, e]));
-  const resolveTarget = (rawUrl: string) => {
-    const ref = extractConfluenceContentId(rawUrl);
-    if (!ref || ref.kind === 'database') return undefined;
-    const rel = priorMap[ref.id];
-    return rel ? entryByPath.get(rel) : undefined;
-  };
+  // Detached job runs under ALS { kind: 'none' }, so resolve per-space lease directly from runtime before entering space context.
+  const lease = clusterRuntime()?.getHeldSpaceLease?.(spaceSlug) ?? getHeldLease(spaceSlug);
+  const warnings = await runWithSpaceContext(
+    { kind: 'space', space: spaceSlug, term: lease?.term, generation: lease?.generation },
+    async () => {
+      // Confluence links on the board -> app-absolute Folio links. App-absolute
+      // (not relative): an excalidraw element's `link` opens as a plain href from
+      // whatever page URL the viewer is on, so only `/s/<space>/p/<id>` is stable.
+      const priorMap = await readConfluenceMap(spaceSlug);
+      const entryByPath = new Map((await storage.listEntryMetadata(spaceSlug)).map((e) => [e.relPath, e]));
+      const resolveTarget = (rawUrl: string) => {
+        const ref = extractConfluenceContentId(rawUrl);
+        if (!ref || ref.kind === 'database') return undefined;
+        const rel = priorMap[ref.id];
+        return rel ? entryByPath.get(rel) : undefined;
+      };
 
-  // Pure, offline, and selfchecked (dangling bindings / clipped bound text
-  // throw here rather than silently shipping a board that opens wrong).
-  const converted = whiteboard.whiteboardDocumentToSvg(document, {
-    resolveLink: (rawUrl) => {
-      const entry = resolveTarget(rawUrl);
-      return entry ? `/s/${spaceSlug}/p/${entry.id}` : undefined;
+      // Pure, offline, and selfchecked (dangling bindings / clipped bound text
+      // throw here rather than silently shipping a board that opens wrong).
+      const converted = whiteboard.whiteboardDocumentToSvg(document, {
+        resolveLink: (rawUrl) => {
+          const entry = resolveTarget(rawUrl);
+          return entry ? `/s/${spaceSlug}/p/${entry.id}` : undefined;
+        },
+        resolveLinkLabel: (rawUrl) => resolveTarget(rawUrl)?.title,
+        linkLegendHeading: serverText('whiteboard.linksHeading', editorIdentity.lang),
+      });
+
+      const dir = (source.targetPath ?? '').replace(/^\/+|\/+$/g, '');
+      const relPath = `${dir ? `${dir}/` : ''}${translitSlug(metadata.title)}.excalidraw.svg`;
+      const boardId = (await storage.getEntryIdByExactPath(spaceSlug, relPath)) ?? ulid();
+      const absPath = path.join(storage.getSpaceDir(spaceSlug), relPath);
+      await spaceFs.mkdir(path.dirname(absPath), { recursive: true });
+      await spaceFs.writeFileAtomic(absPath, storage.withBoardId(converted.svg, boardId));
+
+      await mergeConfluenceMap(spaceSlug, { [target.whiteboardId]: relPath });
+      await storage.scanSpace(spaceSlug);
+      await lateWrite.commitAllVerified(spaceSlug, storage.getRepoDir(spaceSlug), () => git.commitAll(storage.getRepoDir(spaceSlug), `docs: import board from Confluence «${metadata.title}»`, editorIdentity));
+      return converted.warnings;
     },
-    resolveLinkLabel: (rawUrl) => resolveTarget(rawUrl)?.title,
-    linkLegendHeading: serverText('whiteboard.linksHeading', editorIdentity.lang),
-  });
+  );
 
-  const dir = (source.targetPath ?? '').replace(/^\/+|\/+$/g, '');
-  const relPath = `${dir ? `${dir}/` : ''}${translitSlug(metadata.title)}.excalidraw.svg`;
-  const boardId = (await storage.getEntryIdByExactPath(spaceSlug, relPath)) ?? ulid();
-  const absPath = path.join(storage.getSpaceDir(spaceSlug), relPath);
-  await mkdirInRepo(path.dirname(absPath));
-  await storage.writeFileAtomic(absPath, storage.withBoardId(converted.svg, boardId));
-
-  await mergeConfluenceMap(spaceSlug, { [target.whiteboardId]: relPath });
-  await storage.scanSpace(spaceSlug);
-  await lateWrite.commitAllVerified(spaceSlug, storage.getRepoDir(spaceSlug), () => git.commitAll(storage.getRepoDir(spaceSlug), `docs: import board from Confluence «${metadata.title}»`, editorIdentity));
-
-  setJob(jobId, { status: 'done', done: 1, boards: 1, currentTitle: null, warnings: converted.warnings });
+  setJob(jobId, { status: 'done', done: 1, boards: 1, currentTitle: null, warnings });
 }
 
 async function runImportJob(jobId: string, source: ConfluenceSource, editorIdentity: ImportIdentity): Promise<void> {
@@ -2956,97 +3037,104 @@ async function runImportJob(jobId: string, source: ConfluenceSource, editorIdent
   }
   setJob(jobId, { targetSpace: spaceSlug });
 
-  // ---- tree -> paths, then write every file straight to disk (same shape
-  // as a normal Folio page: gray-matter frontmatter + body), THEN a single
-  // scanSpace() indexes everything at once -- mirrors exactly how the
-  // hands-run script wrote a whole tree of files before any indexing step
-  // existed to read them back. ------------------------------------------
-  const pathAssignable = new Map<string, PathAssignable>(
-    [...pages.values()].map((p) => [p.id, { id: p.id, title: p.title, children: p.children }]),
+  // Detached job runs under ALS { kind: 'none' }, so resolve per-space lease directly from runtime before entering space context.
+  const lease = clusterRuntime()?.getHeldSpaceLease?.(spaceSlug) ?? getHeldLease(spaceSlug);
+  await runWithSpaceContext(
+    { kind: 'space', space: spaceSlug, term: lease?.term, generation: lease?.generation },
+    async () => {
+      // ---- tree -> paths, then write every file straight to disk (same shape
+      // as a normal Folio page: gray-matter frontmatter + body), THEN a single
+      // scanSpace() indexes everything at once -- mirrors exactly how the
+      // hands-run script wrote a whole tree of files before any indexing step
+      // existed to read them back. ------------------------------------------
+      const pathAssignable = new Map<string, PathAssignable>(
+        [...pages.values()].map((p) => [p.id, { id: p.id, title: p.title, children: p.children }]),
+      );
+      // Links to content imported by PREVIOUS jobs into this same space resolve
+      // through the persisted map; this job's own pages (below) win over it.
+      const priorMap = await readConfluenceMap(spaceSlug);
+      const rootBaseDir = await chooseRootBaseDir(spaceSlug, source.targetPath, rootId, root.title, priorMap);
+      const relPaths = assignPaths(rootId, pathAssignable, rootBaseDir);
+
+      // Global filename-tail -> asset index (mirrors the hands-run script's
+      // "search downloaded attachments by filename tail, preferring the current
+      // page's own" behavior) -- export_view <img src> URLs don't carry a page id
+      // in a directly-matchable form, only the attachment's own filename.
+      const allAttachmentsByTail = new Map<string, (UploadedAttachment & { pageId: string })[]>();
+      for (const [pageId, uploaded] of attachmentsByPage) {
+        for (const att of uploaded) {
+          const list = allAttachmentsByTail.get(att.filenameTail) ?? [];
+          list.push({ ...att, pageId });
+          allAttachmentsByTail.set(att.filenameTail, list);
+        }
+      }
+
+      const td = buildTurndownService();
+      const spaceDir = storage.getSpaceDir(spaceSlug);
+      for (const [id, page] of pages) {
+        const relPath = relPaths.get(id);
+        if (!relPath) continue;
+        const myDir = path.posix.dirname(relPath) === '.' ? '' : `${path.posix.dirname(relPath)}/`;
+
+        /** The attachment stored under this filename tail — this page's own copy wins over another page's. */
+        const pickAttachment = (tail: string): UploadedAttachment | undefined => {
+          const candidates = allAttachmentsByTail.get(tail);
+          if (!candidates?.length) return undefined;
+          return candidates.find((c) => c.pageId === id) ?? candidates[0];
+        };
+        const resolveAsset = (url: string): ResolvedAsset | undefined => {
+          const name = extractConfluenceAttachmentName(url);
+          const hit = name ? pickAttachment(sanitizeFilenameTail(name)) : undefined;
+          return hit ? { url: hit.url, filename: hit.filename, isImage: hit.isImage } : undefined;
+        };
+
+        const ctx: PageConversionContext = {
+          storageXml: page.storageXml,
+          // Attachment hrefs are handled by the converter itself (resolveHref) —
+          // it checks resolveAsset before ever calling this.
+          resolveLink: (href) => {
+            const ref = extractConfluenceContentId(href);
+            if (!ref || ref.kind === 'database') return undefined; // databases are never imported
+            const targetRel = relPaths.get(ref.id) ?? priorMap[ref.id];
+            if (!targetRel) return normalizeUnresolvedConfluenceHref(href, parsed.base);
+            return relLink(relPath, targetRel);
+          },
+          resolveImage: (src) => {
+            const tail = sanitizeFilenameTail(safeDecodeUriComponent(src.split('?')[0].split('/').pop() || ''));
+            const hit = pickAttachment(tail);
+            return hit?.isImage ? hit.url : undefined;
+          },
+          resolveAsset,
+        };
+
+        const md = convertPageHtml(td, page.exportHtml, ctx);
+        const siblings = page.parentId ? (pages.get(page.parentId)?.children ?? []).filter((k) => pages.has(k)) : [];
+        const order = siblings.indexOf(id);
+        // Reuse an EXISTING id if this path is already indexed (always true for the
+        // confluence root landing on a brand-new space's own placeholder index.md;
+        // possible for any page if re-importing over existing content) — minting a
+        // fresh ulid here unconditionally caused a real bug: scanSpace's own upsert
+        // keys ON CONFLICT (id), not (space_slug, path), so a fresh id at an
+        // already-occupied path is a guaranteed unique-constraint violation on the
+        // very next scan, not just a harmless "extra" page.
+        const pageId = (await storage.getEntryIdByExactPath(spaceSlug, relPath)) ?? ulid();
+        const fm: Record<string, unknown> = { id: pageId };
+        if (order >= 0) fm.order = (order + 1) * 10;
+
+        const body = composePageBody(page.title, md, editorIdentity.lang);
+        const out = matter.stringify(body, fm);
+        const absPath = path.join(spaceDir, relPath);
+        await spaceFs.mkdir(path.dirname(absPath), { recursive: true });
+        await assertImporterActive(jobId); // the write phase of a large tree takes time too
+        await spaceFs.writeFileAtomic(absPath, out);
+        void myDir; // computed for parity with the hands-run script's per-page asset dir; assets themselves already live in the global store, not alongside the page.
+      }
+
+      await mergeConfluenceMap(spaceSlug, Object.fromEntries([...relPaths].filter(([pid]) => pages.has(pid))));
+      await storage.scanSpace(spaceSlug);
+      await lateWrite.commitAllVerified(spaceSlug, storage.getRepoDir(spaceSlug), () => git.commitAll(storage.getRepoDir(spaceSlug), `docs: import from Confluence «${root.title}»`, editorIdentity));
+    },
   );
-  // Links to content imported by PREVIOUS jobs into this same space resolve
-  // through the persisted map; this job's own pages (below) win over it.
-  const priorMap = await readConfluenceMap(spaceSlug);
-  const rootBaseDir = await chooseRootBaseDir(spaceSlug, source.targetPath, rootId, root.title, priorMap);
-  const relPaths = assignPaths(rootId, pathAssignable, rootBaseDir);
-
-  // Global filename-tail -> asset index (mirrors the hands-run script's
-  // "search downloaded attachments by filename tail, preferring the current
-  // page's own" behavior) -- export_view <img src> URLs don't carry a page id
-  // in a directly-matchable form, only the attachment's own filename.
-  const allAttachmentsByTail = new Map<string, (UploadedAttachment & { pageId: string })[]>();
-  for (const [pageId, uploaded] of attachmentsByPage) {
-    for (const att of uploaded) {
-      const list = allAttachmentsByTail.get(att.filenameTail) ?? [];
-      list.push({ ...att, pageId });
-      allAttachmentsByTail.set(att.filenameTail, list);
-    }
-  }
-
-  const td = buildTurndownService();
-  const spaceDir = storage.getSpaceDir(spaceSlug);
-  for (const [id, page] of pages) {
-    const relPath = relPaths.get(id);
-    if (!relPath) continue;
-    const myDir = path.posix.dirname(relPath) === '.' ? '' : `${path.posix.dirname(relPath)}/`;
-
-    /** The attachment stored under this filename tail — this page's own copy wins over another page's. */
-    const pickAttachment = (tail: string): UploadedAttachment | undefined => {
-      const candidates = allAttachmentsByTail.get(tail);
-      if (!candidates?.length) return undefined;
-      return candidates.find((c) => c.pageId === id) ?? candidates[0];
-    };
-    const resolveAsset = (url: string): ResolvedAsset | undefined => {
-      const name = extractConfluenceAttachmentName(url);
-      const hit = name ? pickAttachment(sanitizeFilenameTail(name)) : undefined;
-      return hit ? { url: hit.url, filename: hit.filename, isImage: hit.isImage } : undefined;
-    };
-
-    const ctx: PageConversionContext = {
-      storageXml: page.storageXml,
-      // Attachment hrefs are handled by the converter itself (resolveHref) —
-      // it checks resolveAsset before ever calling this.
-      resolveLink: (href) => {
-        const ref = extractConfluenceContentId(href);
-        if (!ref || ref.kind === 'database') return undefined; // databases are never imported
-        const targetRel = relPaths.get(ref.id) ?? priorMap[ref.id];
-        if (!targetRel) return normalizeUnresolvedConfluenceHref(href, parsed.base);
-        return relLink(relPath, targetRel);
-      },
-      resolveImage: (src) => {
-        const tail = sanitizeFilenameTail(safeDecodeUriComponent(src.split('?')[0].split('/').pop() || ''));
-        const hit = pickAttachment(tail);
-        return hit?.isImage ? hit.url : undefined;
-      },
-      resolveAsset,
-    };
-
-    const md = convertPageHtml(td, page.exportHtml, ctx);
-    const siblings = page.parentId ? (pages.get(page.parentId)?.children ?? []).filter((k) => pages.has(k)) : [];
-    const order = siblings.indexOf(id);
-    // Reuse an EXISTING id if this path is already indexed (always true for the
-    // confluence root landing on a brand-new space's own placeholder index.md;
-    // possible for any page if re-importing over existing content) — minting a
-    // fresh ulid here unconditionally caused a real bug: scanSpace's own upsert
-    // keys ON CONFLICT (id), not (space_slug, path), so a fresh id at an
-    // already-occupied path is a guaranteed unique-constraint violation on the
-    // very next scan, not just a harmless "extra" page.
-    const pageId = (await storage.getEntryIdByExactPath(spaceSlug, relPath)) ?? ulid();
-    const fm: Record<string, unknown> = { id: pageId };
-    if (order >= 0) fm.order = (order + 1) * 10;
-
-    const body = composePageBody(page.title, md, editorIdentity.lang);
-    const out = matter.stringify(body, fm);
-    const absPath = path.join(spaceDir, relPath);
-    await mkdirInRepo(path.dirname(absPath));
-    await assertImporterActive(jobId); // the write phase of a large tree takes time too
-    await writeFileAtomic(absPath, out);
-    void myDir; // computed for parity with the hands-run script's per-page asset dir; assets themselves already live in the global store, not alongside the page.
-  }
-
-  await mergeConfluenceMap(spaceSlug, Object.fromEntries([...relPaths].filter(([pid]) => pages.has(pid))));
-  await storage.scanSpace(spaceSlug);
-  await lateWrite.commitAllVerified(spaceSlug, storage.getRepoDir(spaceSlug), () => git.commitAll(storage.getRepoDir(spaceSlug), `docs: import from Confluence «${root.title}»`, editorIdentity));
 
   setJob(jobId, { status: 'done', currentTitle: null });
 }

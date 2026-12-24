@@ -21,6 +21,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { ChatIntegrationsAdminInfo } from '../../../shared/contracts.js';
 import * as session from '../../auth/session.js';
+import { clusterRoute } from '../../cluster/routeConfig.js';
 import { badRequest, notFound } from '../../errors.js';
 import { issuerFor } from '../../oauth/routes.js';
 import { chatEnvPresence, slackConfig, teamsConfig } from './config.js';
@@ -39,6 +40,7 @@ const header = (request: FastifyRequest, name: string): string | undefined => {
 };
 
 export async function registerChatIntegrationRoutes(app: FastifyInstance): Promise<void> {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
   // Slack signs the RAW body: this scope keeps it as a string instead of parsing it.
   await app.register(async (slack) => {
     const raw = (_req: unknown, body: string | Buffer, done: (err: Error | null, body?: unknown) => void) => done(null, typeof body === 'string' ? body : body.toString('utf8'));
@@ -53,7 +55,7 @@ export async function registerChatIntegrationRoutes(app: FastifyInstance): Promi
       return check === 'ok' ? { ok: true, body } : { ok: false, status: 401 };
     };
 
-    slack.post('/api/integrations/slack/events', async (request, reply) => {
+    slack.post('/api/integrations/slack/events', noneRoute, async (request, reply) => {
       const auth = authenticate(request);
       if (!auth.ok) return reply.status(auth.status).send({ error: auth.status === 404 ? 'not found' : 'invalid signature' });
       let envelope: SlackEnvelope;
@@ -66,14 +68,14 @@ export async function registerChatIntegrationRoutes(app: FastifyInstance): Promi
     });
 
     // A url button in an unfurl still posts an interaction; it only needs an acknowledgement.
-    slack.post('/api/integrations/slack/interactions', async (request, reply) => {
+    slack.post('/api/integrations/slack/interactions', noneRoute, async (request, reply) => {
       const auth = authenticate(request);
       if (!auth.ok) return reply.status(auth.status).send({ error: auth.status === 404 ? 'not found' : 'invalid signature' });
       return reply.status(200).send('');
     });
   });
 
-  app.post('/api/integrations/teams/messages', async (request, reply) => {
+  app.post('/api/integrations/teams/messages', noneRoute, async (request, reply) => {
     const cfg = teamsConfig();
     if (!cfg) return reply.status(404).send({ error: 'not found' });
     const activity = (typeof request.body === 'object' && request.body !== null ? request.body : {}) as TeamsActivity;
@@ -121,11 +123,12 @@ async function adminInfo(base: string): Promise<ChatIntegrationsAdminInfo> {
 }
 
 export function registerChatIntegrationProtectedRoutes(scope: FastifyInstance): void {
-  scope.get('/api/me/chat-links', async (request) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  scope.get('/api/me/chat-links', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return { links: await listLinksForUser(request.authUser!.id) };
   });
-  scope.delete('/api/me/chat-links/:id', async (request) => {
+  scope.delete('/api/me/chat-links/:id', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const { id } = request.params as { id: string };
     if (!UUID_RE.test(id) || !(await deleteLinkForUser(request.authUser!.id, id))) throw notFound('chat link');
@@ -137,26 +140,26 @@ export function registerChatIntegrationProtectedRoutes(scope: FastifyInstance): 
     return session.requireInstanceAdmin(request);
   };
 
-  scope.get('/api/admin/integrations/chat', async (request): Promise<ChatIntegrationsAdminInfo> => {
+  scope.get('/api/admin/integrations/chat', noneRoute, async (request): Promise<ChatIntegrationsAdminInfo> => {
     requireAdmin(request);
     return adminInfo(issuerFor(request));
   });
-  scope.get('/api/admin/integrations/chat/links', async (request) => {
+  scope.get('/api/admin/integrations/chat/links', noneRoute, async (request) => {
     requireAdmin(request);
     return { links: await adminListLinks() };
   });
-  scope.delete('/api/admin/integrations/chat/links/:id', async (request) => {
+  scope.delete('/api/admin/integrations/chat/links/:id', noneRoute, async (request) => {
     const admin = requireAdmin(request);
     const { id } = request.params as { id: string };
     if (!UUID_RE.test(id) || !(await adminDeleteLink(admin.id, id))) throw notFound('chat link');
     return { ok: true };
   });
-  scope.get('/api/admin/integrations/chat/slack-manifest.yaml', async (request, reply) => {
+  scope.get('/api/admin/integrations/chat/slack-manifest.yaml', noneRoute, async (request, reply) => {
     requireAdmin(request);
     const base = issuerFor(request);
     return reply.type('text/yaml; charset=utf-8').header('cache-control', 'no-store').send(slackManifestYaml(base, await previewDomains(base)));
   });
-  scope.get('/api/admin/integrations/chat/teams-package.zip', async (request, reply) => {
+  scope.get('/api/admin/integrations/chat/teams-package.zip', noneRoute, async (request, reply) => {
     requireAdmin(request);
     const appId = (process.env.FOLIO_TEAMS_APP_ID ?? '').trim();
     if (!appId) throw badRequest('set FOLIO_TEAMS_APP_ID first: the package names the bot by its app id');

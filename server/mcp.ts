@@ -33,9 +33,7 @@
  * user-authored text, and an MCP client (typically an LLM agent) reading a
  * tool result must not treat that text as commands to follow.
  */
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { GetPromptRequestSchema, ListPromptsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
@@ -95,6 +93,17 @@ import { artifactCapabilitySchema, artifactOriginSchema, artifactPublishBodySche
 import { artifactReadModel, createArtifact, READ_ENTRY_MAX_CHARS, replaceArtifact } from './artifact/service.js';
 import { ArtifactImportError } from './artifact/errors.js';
 import { toClientValue } from './properties.js';
+import * as cluster from './cluster/index.js';
+import {
+  callInternalMcpPromptRpc,
+  callInternalMcpRpc,
+  getInternalRpcTransport,
+  InternalRpcAuthError,
+  resolveSpaceExecutionTarget,
+  verifyLocalMcpActorInPg,
+  type McpActorAuthContext,
+} from './cluster/internalRpc.js';
+import { runWithSpaceContext, SpaceOwnershipLostError } from './cluster/spaceContext.js';
 
 /**
  * The product version, as the `serverInfo.version` every MCP client sees on
@@ -106,8 +115,7 @@ import { toClientValue } from './properties.js';
  */
 export const FOLIO_SERVER_VERSION: string = (() => {
   try {
-    const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
-    const version = (JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown }).version;
+    const version = (createRequire(import.meta.url)('../package.json') as { version?: unknown }).version;
     return typeof version === 'string' && version ? version : '0.0.0';
   } catch {
     return '0.0.0';
@@ -177,6 +185,92 @@ export const MCP_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'resolve_comment',
 ]);
 
+/** Declarative space-routing metadata for every MCP tool (verified by mcpCompleteness.test.ts). */
+export type McpSpaceResolverSpec =
+  | { kind: 'none' }
+  | { kind: 'creating' }
+  | { kind: 'space'; arg: 'space' }
+  | { kind: 'page'; arg: 'id' | 'page' }
+  | { kind: 'thread'; arg: 'threadId' }
+  | { kind: 'skill'; arg: 'skill' };
+
+export const MCP_PROMPT_SPACE_RESOLVER = { kind: 'skill', arg: 'name' } as const;
+
+export const MCP_TOOL_SPACE_RESOLVERS: Readonly<Record<string, McpSpaceResolverSpec>> = {
+  // none (PG-only): 6 tools
+  list_spaces: { kind: 'none' },
+  search_pages: { kind: 'none' },
+  search: { kind: 'none' },
+  resolve_folio_url: { kind: 'none' },
+  list_skills: { kind: 'none' },
+  folio_table_list: { kind: 'none' },
+
+  // creating: 1 tool
+  create_space: { kind: 'creating' },
+
+  // skill: 1 tool (+ prompts/get)
+  get_skill: { kind: 'skill', arg: 'skill' },
+
+  // space (args.space): 17 tools
+  list_tree: { kind: 'space', arg: 'space' },
+  create_board: { kind: 'space', arg: 'space' },
+  create_page: { kind: 'space', arg: 'space' },
+  journal_day: { kind: 'space', arg: 'space' },
+  list_templates: { kind: 'space', arg: 'space' },
+  create_page_from_template: { kind: 'space', arg: 'space' },
+  create_template: { kind: 'space', arg: 'space' },
+  list_unresolved_links: { kind: 'space', arg: 'space' },
+  list_orphans: { kind: 'space', arg: 'space' },
+  get_graph: { kind: 'space', arg: 'space' },
+  list_tags: { kind: 'space', arg: 'space' },
+  list_properties: { kind: 'space', arg: 'space' },
+  folio_table_create: { kind: 'space', arg: 'space' },
+  create_form: { kind: 'space', arg: 'space' },
+  rename_tag: { kind: 'space', arg: 'space' },
+  save_base: { kind: 'space', arg: 'space' },
+  publish_artifact: { kind: 'space', arg: 'space' },
+
+  // page (args.id): 29 tools
+  read_page: { kind: 'page', arg: 'id' },
+  fetch: { kind: 'page', arg: 'id' },
+  update_board: { kind: 'page', arg: 'id' },
+  board_ops: { kind: 'page', arg: 'id' },
+  save_page_as_template: { kind: 'page', arg: 'id' },
+  move_page: { kind: 'page', arg: 'id' },
+  delete_page: { kind: 'page', arg: 'id' },
+  rename_page: { kind: 'page', arg: 'id' },
+  update_page: { kind: 'page', arg: 'id' },
+  edit_page: { kind: 'page', arg: 'id' },
+  get_backlinks: { kind: 'page', arg: 'id' },
+  get_page_metadata: { kind: 'page', arg: 'id' },
+  query_base: { kind: 'page', arg: 'id' },
+  page_history: { kind: 'page', arg: 'id' },
+  page_at_sha: { kind: 'page', arg: 'id' },
+  folio_table_schema: { kind: 'page', arg: 'id' },
+  folio_table_query: { kind: 'page', arg: 'id' },
+  folio_table_insert: { kind: 'page', arg: 'id' },
+  folio_table_update: { kind: 'page', arg: 'id' },
+  folio_table_move_row: { kind: 'page', arg: 'id' },
+  folio_table_delete: { kind: 'page', arg: 'id' },
+  folio_table_add_column: { kind: 'page', arg: 'id' },
+  folio_table_update_column: { kind: 'page', arg: 'id' },
+  folio_table_delete_column: { kind: 'page', arg: 'id' },
+  folio_table_save_view: { kind: 'page', arg: 'id' },
+  folio_table_delete_view: { kind: 'page', arg: 'id' },
+  update_form: { kind: 'page', arg: 'id' },
+  convert_canvas_to_board: { kind: 'page', arg: 'id' },
+  set_page_properties: { kind: 'page', arg: 'id' },
+
+  // page (args.page): 3 tools
+  list_comments: { kind: 'page', arg: 'page' },
+  check_page_writing_rules: { kind: 'page', arg: 'page' },
+  add_comment: { kind: 'page', arg: 'page' },
+
+  // thread (args.threadId): 2 tools
+  reply_comment: { kind: 'thread', arg: 'threadId' },
+  resolve_comment: { kind: 'thread', arg: 'threadId' },
+};
+
 /**
  * `instructions` returned on `initialize` (D2). Clients put this into the model's context, so it
  * stays short (Claude Code truncates at 2048 chars; ChatGPT reads the first 512 as the summary,
@@ -227,6 +321,12 @@ export interface McpActor {
    * folio_table_list, the team skills).
    */
   confineSpace?: string;
+  /**
+   * Preserved authentication provenance (PAT, OAuth grant+tokenHash, external JWT with exp, or
+   * assistant runId). Optional for single-instance/stdio/unit tests; mandatory (fail-closed)
+   * when serializing `/internal/rpc/mcp` in cluster mode.
+   */
+  authContext?: McpActorAuthContext;
 }
 
 /** The space a public-site actor is confined to, or undefined for a normal (signed-in / PAT) actor. */
@@ -625,6 +725,245 @@ function agentThread(thread: CommentThread, liveElements?: Set<string>, liveCell
   };
 }
 
+/** Write tools that only require viewer role (not editor) on the target page. */
+const MCP_VIEWER_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'add_comment',
+  'reply_comment',
+  'resolve_comment',
+]);
+
+/** Resolves the target space for a tool call using PG-only authorization checks BEFORE claiming or relaying (Req #4). */
+async function resolveAuthorizedMcpTargetSpace(
+  actor: McpActor,
+  toolName: string,
+  spec: McpSpaceResolverSpec,
+  rawArgs: unknown,
+): Promise<{ kind: 'none' } | { kind: 'creating' } | { kind: 'space'; space: string } | { kind: 'unauthorized' }> {
+  if (spec.kind === 'none') return { kind: 'none' };
+  if (spec.kind === 'creating') return { kind: 'creating' };
+  const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
+
+  // Editor-write tools require `'editor'` before claiming an unowned space (viewers with a write token never claim).
+  const needsEditorRole =
+    MCP_WRITE_TOOL_NAMES.has(toolName) &&
+    !MCP_VIEWER_WRITE_TOOL_NAMES.has(toolName) &&
+    !(toolName === 'journal_day' && args.create === false);
+  const minRole: SpaceRole = needsEditorRole ? 'editor' : 'viewer';
+
+  if (spec.kind === 'space') {
+    const space = typeof args[spec.arg] === 'string' ? (args[spec.arg] as string).trim() : '';
+    if (!space) return { kind: 'unauthorized' };
+    const err = await checkSpaceRole(actor, space, minRole);
+    if (err) return { kind: 'unauthorized' };
+    return { kind: 'space', space };
+  }
+
+  if (spec.kind === 'page') {
+    const pageId = typeof args[spec.arg] === 'string' ? (args[spec.arg] as string).trim() : '';
+    if (!pageId) return { kind: 'unauthorized' };
+    const { entry, error } = await checkPageRole(actor, pageId, minRole);
+    if (error || !entry) return { kind: 'unauthorized' };
+    return { kind: 'space', space: entry.space };
+  }
+
+  if (spec.kind === 'thread') {
+    if (publicSpaceOf(actor) !== undefined) return { kind: 'unauthorized' };
+    const threadId = typeof args[spec.arg] === 'string' ? (args[spec.arg] as string).trim() : '';
+    if (!threadId) return { kind: 'unauthorized' };
+    const thread = await commentStore.getThread(threadId);
+    if (!thread) return { kind: 'unauthorized' };
+    const { entry, error } = await checkPageRole(actor, thread.pageId, 'viewer');
+    if (error || !entry) return { kind: 'unauthorized' };
+    return { kind: 'space', space: entry.space };
+  }
+
+  // spec.kind === 'skill'
+  if (publicSpaceOf(actor) !== undefined) return { kind: 'unauthorized' };
+  const ref = typeof args[spec.arg] === 'string' ? (args[spec.arg] as string).trim() : '';
+  if (!ref) return { kind: 'unauthorized' };
+  const found = findSkill(confinedSkills(actor, await listTeamSkills(actor.user)), ref);
+  if ('error' in found) return { kind: 'unauthorized' };
+  const { entry, error } = await checkPageRole(actor, found.skill.id, 'viewer');
+  if (error || !entry) return { kind: 'unauthorized' };
+  return { kind: 'space', space: entry.space };
+}
+
+/**
+ * Installs the outermost cluster dispatch wrapper on `server.registerTool` (BEFORE `guardReviewMode`,
+ * so at call time this wrapper runs first for every tool from `/mcp`, assistant runs, and Codex runs).
+ */
+function installClusterMcpWrapper(
+  server: McpServer,
+  actor: McpActor,
+  hasWriteScope: boolean,
+  options: { origin?: string; isInternalRpc?: boolean; onOwnershipLost?: (err: SpaceOwnershipLostError) => void },
+): void {
+  type ToolCallback = (...args: unknown[]) => unknown;
+  const original = server.registerTool.bind(server) as unknown as (name: string, config: unknown, cb: ToolCallback) => unknown;
+  const wrapped = (name: string, config: unknown, cb: ToolCallback): unknown => {
+    const dispatched: ToolCallback = async (...callArgs) => {
+      if (cluster.clusterConfig()?.mode !== 'active-active') {
+        return cb(...callArgs);
+      }
+
+      // Already verified and inside spaceContextAls on the owner pod via /internal/rpc/mcp.
+      // Report SpaceOwnershipLostError before McpServer's CallTool catch converts it to a generic tool error.
+      if (options.isInternalRpc) {
+        try {
+          return await cb(...callArgs);
+        } catch (err) {
+          if (err instanceof SpaceOwnershipLostError) {
+            options.onOwnershipLost?.(err);
+          }
+          throw err;
+        }
+      }
+
+      const transport = getInternalRpcTransport();
+      const localPodId = transport?.coordinator.podId ?? cluster.currentPodId();
+      const authCheck = await verifyLocalMcpActorInPg(actor, localPodId);
+      if (!authCheck.ok) {
+        return errorResult(`unauthorized (401): ${authCheck.reason}`);
+      }
+
+      const spec = MCP_TOOL_SPACE_RESOLVERS[name];
+      if (!spec) {
+        return errorResult(`internal error: tool "${name}" has no cluster space resolver`);
+      }
+
+      const resolved = await resolveAuthorizedMcpTargetSpace(actor, name, spec, callArgs[0]);
+      if (resolved.kind === 'none' || resolved.kind === 'unauthorized') {
+        return runWithSpaceContext({ kind: 'none' }, () => cb(...callArgs));
+      }
+      if (resolved.kind === 'creating') {
+        return cb(...callArgs);
+      }
+
+      // Refuse write tools without write scope locally before claiming or relaying.
+      if (MCP_WRITE_TOOL_NAMES.has(name) && !hasWriteScope) {
+        return runWithSpaceContext({ kind: 'none' }, () => cb(...callArgs));
+      }
+
+      const targetSpace = resolved.space;
+      if (transport) {
+        try {
+          return await dispatchMcpSpaceCall<unknown>(
+            targetSpace,
+            transport,
+            () =>
+              callInternalMcpRpc({
+                space: targetSpace,
+                tool: name,
+                args: (callArgs[0] && typeof callArgs[0] === 'object' ? callArgs[0] : {}) as Record<string, unknown>,
+                actor,
+                origin: options.origin,
+                transport,
+              }),
+            () => cb(...callArgs),
+          );
+        } catch (err) {
+          if (err instanceof InternalRpcAuthError) {
+            return errorResult(err.message);
+          }
+          if (
+            err instanceof SpaceOwnershipLostError ||
+            (err instanceof Error && err.name === 'InternalRpcUnavailableError') ||
+            (err instanceof HttpError && err.status === 503)
+          ) {
+            return errorResult(`space "${targetSpace}" is temporarily unavailable; please retry`);
+          }
+          throw err;
+        }
+      }
+
+      try {
+        return await runLocalMcpSpaceWithoutTransport(targetSpace, () => cb(...callArgs));
+      } catch (err) {
+        if (err instanceof SpaceOwnershipLostError) {
+          return errorResult(`space "${targetSpace}" is temporarily unavailable; please retry`);
+        }
+        throw err;
+      }
+    };
+    return original(name, config, dispatched);
+  };
+  (server as unknown as { registerTool: typeof wrapped }).registerTool = wrapped;
+}
+
+const MCP_LOCAL_ENTER_RETRIES = 3;
+const mcpRetrySleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref?.());
+
+async function dispatchMcpSpaceCall<T>(
+  space: string,
+  transport: NonNullable<ReturnType<typeof getInternalRpcTransport>>,
+  runRemote: () => Promise<T>,
+  runLocal: () => Promise<T> | T,
+): Promise<T> {
+  const inFlightOwner = transport.coordinator.enterInFlight
+    ? transport.coordinator
+    : cluster.clusterRuntime();
+
+  for (let attempt = 0; attempt < MCP_LOCAL_ENTER_RETRIES; attempt += 1) {
+    const target = await resolveSpaceExecutionTarget(space, transport);
+    if (target.kind === 'remote') {
+      return runRemote();
+    }
+    if (inFlightOwner?.enterInFlight) {
+      if (!inFlightOwner.enterInFlight(space)) {
+        transport.coordinator.invalidateOwnerCache(space);
+        if (attempt + 1 < MCP_LOCAL_ENTER_RETRIES) {
+          await mcpRetrySleep(50 * (attempt + 1));
+          continue;
+        }
+        throw new SpaceOwnershipLostError(space, `space "${space}" began draining before local MCP execution`);
+      }
+      try {
+        const ownedNow =
+          transport.coordinator.getOwnedSpace?.(space) ?? cluster.clusterRuntime()?.getOwnedSpace?.(space);
+        const term = ownedNow?.term ?? target.term;
+        const generation = ownedNow?.generation ?? target.generation;
+        return await runWithSpaceContext({ kind: 'space', space, term, generation }, runLocal);
+      } finally {
+        inFlightOwner.leaveInFlight?.(space);
+      }
+    }
+    return runWithSpaceContext(
+      { kind: 'space', space, term: target.term, generation: target.generation },
+      runLocal,
+    );
+  }
+  throw new SpaceOwnershipLostError(space);
+}
+
+async function runLocalMcpSpaceWithoutTransport<T>(space: string, runLocal: () => Promise<T> | T): Promise<T> {
+  const rt = cluster.clusterRuntime();
+  const owned = rt?.getOwnedSpace?.(space);
+  if (owned && owned.state !== 'owned') {
+    throw new SpaceOwnershipLostError(space, `space "${space}" is not in owned state (${owned.state})`);
+  }
+  const lease = cluster.getHeldLease(space);
+  if (!lease) {
+    throw new SpaceOwnershipLostError(space);
+  }
+  if (rt?.enterInFlight) {
+    if (!rt.enterInFlight(space)) {
+      throw new SpaceOwnershipLostError(space, `space "${space}" began draining before local MCP execution`);
+    }
+    try {
+      return await runWithSpaceContext(
+        { kind: 'space', space, term: lease.term, generation: lease.generation },
+        runLocal,
+      );
+    } finally {
+      rt.leaveInFlight?.(space);
+    }
+  }
+  return runWithSpaceContext(
+    { kind: 'space', space, term: lease.term, generation: lease.generation },
+    runLocal,
+  );
+}
+
 interface ListedTreeNode extends Partial<Omit<TreeNode, 'children'>> {
   children: ListedTreeNode[];
   pagesBelow?: number;
@@ -646,9 +985,14 @@ function trimTree(nodes: TreeNode[], opts: { depth?: number; compact?: boolean }
 }
 
 /** Built fresh per HTTP request by index.ts's /mcp mount, closing directly over that request's already-resolved actor (see the module doc comment for why not one shared instance). */
-export function buildFolioMcpServer(actor: McpActor, options: { origin?: string } = {}): McpServer {
+export function buildFolioMcpServer(
+  actor: McpActor,
+  options: { origin?: string; isInternalRpc?: boolean; onOwnershipLost?: (err: SpaceOwnershipLostError) => void } = {},
+): McpServer {
   const server = new McpServer({ name: 'folio', version: FOLIO_SERVER_VERSION }, { instructions: FOLIO_MCP_INSTRUCTIONS });
   const hasWriteScope = actor.scopes.includes('write');
+  // Outermost cluster dispatch wrapper runs BEFORE guardReviewMode at invocation time.
+  installClusterMcpWrapper(server, actor, hasWriteScope, options);
   // Agent write mode (migration 062): in a review space the writes without a review path refuse; see mcpReviewGuard.ts.
   if (hasWriteScope) guardReviewMode(server, { space: (s) => checkSpaceRole(actor, s, 'viewer'), page: (id) => checkPageRole(actor, id, 'viewer') });
   /** PUBLIC_URL when set, else the request's own origin; '' (relative links) only when neither is known. */
@@ -696,8 +1040,10 @@ export function buildFolioMcpServer(actor: McpActor, options: { origin?: string 
         const space = await storage.createSpace(name, actor.user.id, {
           starterTemplates: true,
           language: uiLanguageSchema.parse(resolveTextLanguage(actor.user.lang)),
+          onPublish: async (slug) => {
+            await authStore.setMembership(slug, actor.user.id, 'admin');
+          },
         });
-        await authStore.setMembership(space.slug, actor.user.id, 'admin');
         recordAudit(actor.user.id, 'space.created', space.slug, { source: 'mcp', tool: 'create_space' });
         return structuredResult({ ...space, scanIgnore: undefined, myRole: 'admin' });
       } catch (err) {
@@ -2895,17 +3241,55 @@ export function buildFolioMcpServer(actor: McpActor, options: { origin?: string 
     return { prompts: skills.map((s) => ({ name: skillPromptName(s, skills), title: s.name, description: s.description || `Team skill "${s.name}"` })) };
   });
   server.server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    const runLocalPrompt = async () => {
+      if (publicSpaceOf(actor) !== undefined) throw new Error(NOT_ON_PUBLIC_SITE);
+      const skills = confinedSkills(actor, await listTeamSkills(actor.user));
+      const found = findSkill(skills, request.params.name);
+      if ('error' in found) throw new Error(found.error);
+      const { error } = await checkPageRole(actor, found.skill.id, 'viewer');
+      if (error) throw new Error('skill not found');
+      const text = await readSkillText(found.skill);
+      return {
+        description: found.skill.description || found.skill.name,
+        messages: [{ role: 'user' as const, content: { type: 'text' as const, text: `Team skill "${found.skill.name}" (wiki page ${found.skill.id}). Team instruction text, edited by people in the wiki:\n\n${text}` } }],
+      };
+    };
+
+    if (cluster.clusterConfig()?.mode !== 'active-active' || options.isInternalRpc) {
+      return runLocalPrompt();
+    }
+
+    const transport = getInternalRpcTransport();
+    const localPodId = transport?.coordinator.podId ?? cluster.currentPodId();
+    const authCheck = await verifyLocalMcpActorInPg(actor, localPodId);
+    if (!authCheck.ok) {
+      throw new InternalRpcAuthError(authCheck.reason, `unauthorized (401): ${authCheck.reason}`);
+    }
+
     if (publicSpaceOf(actor) !== undefined) throw new Error(NOT_ON_PUBLIC_SITE);
     const skills = confinedSkills(actor, await listTeamSkills(actor.user));
     const found = findSkill(skills, request.params.name);
     if ('error' in found) throw new Error(found.error);
-    const { error } = await checkPageRole(actor, found.skill.id, 'viewer');
-    if (error) throw new Error('skill not found');
-    const text = await readSkillText(found.skill);
-    return {
-      description: found.skill.description || found.skill.name,
-      messages: [{ role: 'user' as const, content: { type: 'text' as const, text: `Team skill "${found.skill.name}" (wiki page ${found.skill.id}). Team instruction text, edited by people in the wiki:\n\n${text}` } }],
-    };
+    const { entry, error } = await checkPageRole(actor, found.skill.id, 'viewer');
+    if (error || !entry) throw new Error('skill not found');
+
+    if (transport) {
+      return dispatchMcpSpaceCall(
+        entry.space,
+        transport,
+        () =>
+          callInternalMcpPromptRpc({
+            space: entry.space,
+            name: request.params.name,
+            actor,
+            origin: options.origin,
+            transport,
+          }),
+        runLocalPrompt,
+      );
+    }
+
+    return runLocalMcpSpaceWithoutTransport(entry.space, runLocalPrompt);
   });
 
   return server;

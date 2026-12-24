@@ -11,8 +11,8 @@ Version: **0.4.16**.
 A team wiki whose content lives in Git. People write in the browser, together
 and in real time; AI agents read and write the same pages through MCP; a space
 can be published as a read-only website. One server process, PostgreSQL, Redis,
-and a directory of Git repositories; optionally a hot standby, several processes
-of which one serves at a time (see "Hot standby").
+and a directory of Git repositories; optionally clustered across several
+processes in hot-standby or experimental active-active mode (see "Clustering").
 
 The Codex plugin bundles folio-wiki and folio-artifacts. Edit the canonical skills under skills/ and sync plugin copies before publishing.
 
@@ -32,10 +32,12 @@ The Codex plugin bundles folio-wiki and folio-artifacts. Edit the canonical skil
 | Redis | The sign-in rate limit, locks, presence | Transient by design |
 | Asset store (local disk or S3) | Uploaded images and attachments, addressed by content hash | No |
 
-Some limits are only in the memory of the server process, not in Redis: the
-limits on public-site downloads and on questions to Folio AI, the cache that
-maps hosts to public sites, and the demo-mode limits on `/mcp` and the OAuth
-endpoints. A restart resets them, and a second process would count on its own.
+Rate limits (sign-in, public-site downloads, public Folio AI questions, demo
+`/mcp` and OAuth caps, and anonymous capability routes) use Redis when
+available; without Redis they fall back to PostgreSQL (`cluster_rate_limits`)
+in cluster modes and to in-process memory in single-instance (`off`) mode. The
+host-to-public-site mapping is cached per process for up to 10 s
+(`server/publicSites.ts`); cross-pod invalidation is deferred to stage 4.
 
 ### Pages and files
 
@@ -354,7 +356,16 @@ it are dropped until it reloads.
   `page_text_backups` with a log line; a board whose save is refused drops its
   kept state (logged). Kept states, the registry of rooms and the bounded waits
   are per process: with several replicas (#39) two processes can hold different
-  states of one page, which this layer does not reconcile. Boards keep their own path and store no hash. Files
+  states of one page, which this layer does not reconcile.
+  Boards use the same two hashes in another order (`persistBoardDoc`): the file,
+  then `noteActivity`, then the snapshot with the file's hash as its marker. The
+  hash covers the scene embedded in the SVG, not the title, icon or order in its
+  header. A write that fails stores the snapshot with that hash in
+  `pending_file_sha256`; so does a write whose `pages_index` update fails, and
+  the next save or the next open redoes that update. On open
+  (`bindBoardState`), a file that matches either hash is the room's own and the
+  snapshot wins; a file changed outside is merged in: elements by version,
+  board fields from the file. Files
   are written atomically (temporary file, then rename; `server/atomicWrite.ts`,
   also used for boards and the local asset store); the temporary files are
   excluded from every `git add -A` and orphans are removed by a scan. A live
@@ -529,10 +540,20 @@ gone. "Take the version from Git" resets a space to the remote branch after
 saving the current state into a backup branch.
 
 Git credentials (`server/git.ts` `remoteAuthEnv`, `server/gitCredentials.ts`):
-authenticated operations (clone, fetch, push, the push-token check, probes with
-a token) run with `credential.helper` reset and `http.followRedirects=false`,
-both set through `GIT_CONFIG_COUNT/KEY_n/VALUE_n` entries appended after any the
-environment already has. The generated askpass helper answers only for the host
+per-space tokens live in individual `0600` files under
+`data/system/git-credentials/<sha256-of-space>.json` so pods owning different
+spaces never race on one shared file. On startup (under `withBootLock` in `off`
+and non-superseded `active-active`, or during `hot-standby` leader acquisition),
+`migrateLegacyGitCredentials` performs a one-way split of any legacy
+`data/system/git-credentials.json` into per-space files and deletes the legacy
+file (back up `data/system` before upgrading if rolling back to an older build
+is needed). Authenticated operations (clone, fetch, push, the push-token check,
+probes with a token) run with `credential.helper` reset and
+`http.followRedirects=false`, both set through `GIT_CONFIG_COUNT/KEY_n/VALUE_n`
+entries appended after any the environment already has (in `off` mode,
+`cleanGitEnv` preserves operator proxy, `XDG_CONFIG_HOME`, `SSH_AUTH_SOCK`,
+`HOME`, and non-secret `GIT_*` variables while stripping Folio/DB/API secrets;
+cluster modes isolate Git strictly). The generated askpass helper answers only for the host
 of the repository: `FOLIO_ASKPASS_HOST` when the URL is known up front (clone,
 probes), otherwise the host of the clone's `remote.origin.url`; a prompt naming
 another host gets an empty answer. So a remote that answers 302 to another host
@@ -570,9 +591,10 @@ the same files.
 - **Light footprint.** A space with a root path (`isLightFootprintSpace`)
   never gets an `id` written into its files, neither on a scan nor on create
   or save. The id lives in the index, found again through the mechanism that
-  file pages already use (a claim, the same path, an orphan of the same size,
-  else a deterministic id from the path), and move, rename, copy, duplicate and
-  restore from the trash all pass their claims on. The space's `.folio` file is
+  file pages already use (a claim, the same path, an access rule that waits at
+  that path, an orphan of the same size, else a deterministic id from the path),
+  and move, rename, copy, duplicate and restore from the trash all pass their
+  claims on. The space's `.folio` file is
   a dotfile inside the folder, `<rootPath>/.<slug>.folio`. A space that already
   has ids in its files or a `<slug>.folio` in the repository root keeps
   working as it did, without a migration. A space without a root path writes
@@ -611,105 +633,252 @@ the same files.
   (a one-time code) and the guest token of a public-site conversation
   (`server/logRedaction.ts`).
 
-### Hot standby (cluster mode)
+### Clustering (hot standby and active/active)
 
-Off by default (`FOLIO_CLUSTER_MODE=off`): single-instance behaviour is exactly
-what it was, apart from the two probes `/healthz` and `/readyz`. With
-`FOLIO_CLUSTER_MODE=hot-standby` (#39, stage 2) several pods share one
-PostgreSQL and one POSIX `ReadWriteMany` volume holding `data/`; one of them,
-the leader, owns every space and serves all traffic, the others wait and take
-over on a crash, a `SIGTERM` or a rolling upgrade. Code: `server/cluster/`.
+Off by default (`FOLIO_CLUSTER_MODE=off`): single-instance behaviour is
+unchanged apart from the two probes `/healthz` and `/readyz`, startup cleanup
+of interrupted `creating`/`deleting` space rows, the one-way split of legacy
+`data/system/git-credentials.json` into per-space files, and secret-stripping
+in `cleanGitEnv` (which still preserves operator proxy, SSH, `HOME`, and
+non-secret `GIT_*` variables in `off` mode). Repository hooks, such as the Git
+LFS `pre-push` hook, run in `off` mode and are disabled in both cluster modes.
+Two cluster
+modes run several pods against one PostgreSQL database and one POSIX
+`ReadWriteMany` volume holding `data/`:
+
+- **`hot-standby`** (#39, stage 2): one pod (the leader) owns every space and
+  serves all traffic; standbys return `/readyz` `503` and take over on crash,
+  `SIGTERM`, or rolling upgrade.
+- **`active-active` (experimental)** (#39, stage 3): every ready pod serves
+  traffic and lazily owns individual spaces in `space_owners`, relaying HTTP
+  requests and `/collab` WebSockets to the owning pod over a dedicated mTLS and
+  HMAC internal listener. Code: `server/cluster/` and `server/net/`.
 
 | Setting | Default | Notes |
 |---|---|---|
-| `FOLIO_CLUSTER_MODE` | `off` | `off` or `hot-standby`; anything else stops the boot |
-| `FOLIO_CLUSTER_LEASE_TTL_MS` | `10000` | 3000..120000 |
-| `FOLIO_CLUSTER_RENEW_INTERVAL_MS` | `3000` | 500..TTL/2 |
-| `FOLIO_CLUSTER_LEASE_MARGIN_MS` | `1500` | 250..TTL - renew - 250; the pod fences itself this long before the lease ends |
-| `FOLIO_CLUSTER_HANDOVER_TIMEOUT_MS` | `25000` | bound of the graceful drain |
-| `FOLIO_CLUSTER_MOUNT_CHECK` | `enforce` | `enforce`, `warn`, `off` |
+| `FOLIO_CLUSTER_MODE` | `off` | `off`, `hot-standby`, or `active-active`; invalid values stop boot |
+| `FOLIO_CLUSTER_LEASE_TTL_MS` | `10000` | `3000..120000` |
+| `FOLIO_CLUSTER_RENEW_INTERVAL_MS` | `3000` | `500..TTL/2` |
+| `FOLIO_CLUSTER_LEASE_MARGIN_MS` | `1500` | `250..TTL - renew - 250`; pod fences itself this long before lease expiry |
+| `FOLIO_CLUSTER_HANDOVER_TIMEOUT_MS` | `25000` | `2000..120000`; bound of the graceful drain |
+| `FOLIO_CLUSTER_MOUNT_CHECK` | `enforce` | `enforce`, `warn`, or `off` |
 | `FOLIO_CLUSTER_VERSION` | `package.json` version | override for upgrade tests |
-| `FOLIO_SECRET` | required | at least 32 bytes in cluster mode; all pods must share it (HKDF fingerprint in `cluster_meta`) |
+| `FOLIO_SECRET` | required | at least 32 bytes in cluster modes; shared by all pods (HKDF fingerprint in `cluster_meta`). Rotating `FOLIO_SECRET` requires a full stop of all pods |
+| `FOLIO_CLUSTER_INTERNAL_PORT` | `4872` | active-active internal mTLS listener port; must differ from `PORT` |
+| `FOLIO_CLUSTER_INTERNAL_BIND` | `0.0.0.0` | active-active internal bind address |
+| `FOLIO_CLUSTER_ADVERTISE_ADDR` | required in active-active | `host:port` or `[ipv6]:port` reachable by peers; loopback rejected unless `FOLIO_CLUSTER_ALLOW_LOOPBACK_ADDR=1` |
+| `FOLIO_CLUSTER_MTLS_CA` | required in active-active | PEM CA bundle path verifying peer leaf certificates |
+| `FOLIO_CLUSTER_MTLS_CERT` | required in active-active | PEM leaf certificate path with both `serverAuth` and `clientAuth` EKUs |
+| `FOLIO_CLUSTER_MTLS_KEY` | required in active-active | PEM private key matching the leaf certificate |
+| `PUBLIC_URL` | required in active-active | valid `http://` or `https://` public URL |
+| `TRUST_PROXY` | required in active-active | explicit comma-separated IP/CIDR list; keywords and `/0` are refused |
+| `FOLIO_CLUSTER_INTERNAL_ALLOWLIST` | empty | comma-separated hosts, IPs, or CIDRs allowed by outbound SSRF/Git guards |
+| `FOLIO_CLUSTER_ALLOW_GIT_SSH` | `0` | set `1` to allow `ssh://` and SCP Git remotes (pinned to validated IP via `HostName`) |
+| `FOLIO_CLUSTER_TRUST_OPERATOR_PROXY_DNS` | `0` | set `1` to let the operator HTTP(S) proxy resolve names for Git and for fetchers that may use the allowlist or reach private addresses; strictly public scopes are always checked locally |
+| `FOLIO_CLUSTER_PDF_MAX_CONCURRENT` | `2` | `1..32`; caps concurrent Chromium PDF exports cluster-wide via PostgreSQL advisory lock slots (max 1 local render per pod) |
+| `EXPORT_PDF_SLOT_WAIT_MS` | `30000` | cluster modes: how long a PDF export, or a picture of a DOCX export, waits for a render slot before the export answers `503` with `Retry-After`; a value that is not a positive number means `30000` |
 
-- **Lease.** One row, `cluster_instance_lease` (migration 078), names the
-  leader and a monotonic `term`. It is claimed and renewed on a dedicated
-  connection outside the pool (`newClusterLeaseClient`, 2 s timeouts), so a
-  saturated pool never starves it. A local deadline on `performance.now()`
+`EXPORT_ALLOW_REMOTE_ASSETS` is refused at boot in both `hot-standby` and
+`active-active`. Mixing `hot-standby` and `active-active` pods against the same
+database is rejected symmetrically; stop all pods before switching cluster mode.
+
+- **Lease (hot-standby).** One row, `cluster_instance_lease` (migration 078),
+  names the leader and a monotonic `term`. It is claimed and renewed on a
+  dedicated connection outside the pool (`newClusterLeaseClient`, 2 s timeouts),
+  so a saturated pool never starves it. A local deadline on `performance.now()`
   (`sentAt + TTL - margin`) fences the pod even when that connection hangs.
   States: `starting`, `standby`, `acquiring`, `active`, `draining`, `outdated`,
   `fenced`. `isServing()` (HTTP and WebSocket gate) is true only when `active`;
   `getHeldLease()` (internal writes) also in `acquiring` and `draining`.
-- **Fence** (`fencePod`): drops rooms (sockets detached first, so no save runs;
-  `ydoc_state` is never written or deleted), `/events` sockets, assistant runs
-  (their rows are guarded by `pod_id`), warm slots, Codex runs (the shutdown
-  signal is re-armable), timers and caches, then re-registers under a new pod
-  id once PostgreSQL answers. It never exits the process. A collab room's saves
-  are bound to the lease generation it opened under, so a save stuck across a
-  fence and a later re-election cannot write under the new term.
-- **Acquisition** (`server/cluster/recovery.ts`), before `/readyz` turns 200
-  and while the lease keeps renewing: sweeper (dead pods' runs and rows), the
-  startup steps that touch `data/` (Codex run root, askpass, space registry,
-  JSON import, trash backfill), reconciliation of the in-flight writes of
-  earlier terms, then per space: stale `.git` locks moved to
-  `<gitDir>/folio-stale-locks/`, an interrupted merge aborted,
-  `.git/folio-held` put back (`git.recoverHeld`), then the scan.
+- **Per-space ownership (active-active).** Migration 085 extends `cluster_pods`
+  (`cluster_mode`, `outdated`, `addr`, `cert_fp`, `prev_cert_fp`,
+  `cert_rotated_at`), adds `space_owners` (one row per space with monotonic
+  `term`), adds creation/deletion/conflict/scan/public-site-meta columns on
+  `spaces`, nullable `pages_index.seo_*` columns (NULL fails closed as unlisted
+  and `noindex` until a post-085 scan runs), `page_id_claims`, `audit_log`
+  `client_ip`/`pod_id`, and five
+  `UNLOGGED` operational tables (`cluster_rate_limits`, `cluster_print_tickets`,
+  `cluster_import_jobs`, `cluster_space_import_progress`,
+  `cluster_codex_logins`). Each pod renews its own heartbeat lease in
+  `cluster_pods` on a dedicated connection and lazily claims unowned spaces via
+  an 8-step deadlock-free PostgreSQL transaction (`server/cluster/spaceOwners.ts`),
+  capped at 8 concurrent claims per pod.
+- **Three fencing choke points.** Every repo filesystem mutation
+  (`server/cluster/spaceFs.ts`), Git subprocess (`server/cluster/gitExec.ts`,
+  running in its own process group through the pod-local loopback SSRF proxy
+  `server/net/gitLoopbackProxy.ts`), and space-scoped PostgreSQL write
+  (`server/cluster/spaceTx.ts`, holding `FOR SHARE` on `space_owners`) checks
+  live ownership and term before touching state. In both cluster modes Git runs
+  without the operator's global configuration, proxy variables and hooks, but
+  keeps `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`, and the `safe.directory`,
+  `http.sslCAInfo` and `http.sslCAPath` entries of `GIT_CONFIG_*` and of the
+  global config file (`GIT_CONFIG_GLOBAL`, else the XDG file and
+  `~/.gitconfig`; at most 256 KiB each, includes and subsections ignored). `log`, `show`, `merge`, `reset` and the other commands that
+  fetch only in a partial clone count as remote operations only when a
+  `remote.<name>.promisor` is set.
+- **Outbound proxy.** With `NODE_USE_ENV_PROXY=1`, `server/net/ssrfGuard.ts`
+  sends Git provider, OIDC, Confluence and assistant requests through
+  `HTTP_PROXY`/`HTTPS_PROXY` (an `http://` proxy URL), except for `NO_PROXY`
+  matches. In `off` mode, scopes that may reach private addresses leave name
+  resolution to the proxy. In cluster modes the target is resolved and checked
+  locally and the tunnel goes to that address.
+  `FOLIO_CLUSTER_TRUST_OPERATOR_PROXY_DNS=1` hands name resolution to the proxy
+  only for fetchers that may use the internal allowlist or reach private
+  addresses. Strictly public scopes (`allowlist: false`, such as the `user` and
+  `space` assistant endpoints) are always resolved and checked locally. OAuth
+  client metadata documents and artifact links never use the proxy: Folio
+  resolves them, accepts public addresses only and connects directly. A
+  deployment whose only way out is the proxy therefore cannot register OAuth
+  clients by metadata document (CIMD) or import artifacts by URL. Cloud
+  metadata and link-local addresses are refused everywhere, as a target and as
+  the proxy itself (for Git in cluster modes too). In cluster modes the cluster
+  internal port is refused the same way on any address that is not public,
+  allowlisted or not. The exception is a target whose name resolution is left to
+  the proxy; there the proxy must filter egress itself. `ssrfGuard.ts` still
+  looks such a name up and refuses it when a returned address is metadata,
+  link-local or, in cluster modes, a non-public address on the internal port,
+  but not because it is private. It then sends the proxy the host name, not the
+  checked address, so the proxy does its own lookup and may get another answer.
+  When the local lookup fails (`dns_error`), no target address is checked here.
+  Git with `FOLIO_CLUSTER_TRUST_OPERATOR_PROXY_DNS=1` does no local lookup of a
+  target it sends through the proxy. It refuses known metadata names, literal
+  metadata and link-local addresses, and on the cluster internal port
+  `localhost`, `*.localhost` and literal non-public addresses. It forwards every
+  other name and literal address, private ones included, without reading
+  `FOLIO_CLUSTER_INTERNAL_ALLOWLIST`. In all other cases, private and loopback
+  addresses depend on the fetcher's policy and on that allowlist, and so do
+  literal addresses in `ssrfGuard.ts` when the proxy resolves names.
+- **Internal mTLS, HMAC, and relay.** Each active-active pod runs a dedicated
+  internal HTTPS listener (`server/cluster/internalServer.ts`, `mtls.ts`,
+  `internalAuth.ts`) that pins peer leaf cert SHA-256 fingerprints from
+  `cluster_pods` (supporting zero-restart rotation with a 5-minute grace
+  window) and verifies canonical HMAC-SHA256 signatures with a 60 s anti-replay
+  nonce cache. Public-edge requests strip all internal headers before routing.
+  Non-owner pods verify authentication and authorization before claiming or
+  relaying (`server/cluster/routeConfig.ts`, `relay.ts`, `internalRpc.ts`),
+  stream HTTP and `/collab` WebSockets to the space owner, and never leak `421
+  Misdirected Request` to external callers. A peer that answers `421`, or `401`
+  with `x-folio-internal-auth-error`, refused the request before running it, so
+  a request with an empty or buffered body is replayed, whatever its method. A
+  connection that drops after the request was sent may have run it: only `GET`,
+  `HEAD`, `OPTIONS` and idempotent RPCs are tried again. A mutating one answers
+  `503` if no response headers have been sent to the client yet; once they have,
+  the client's connection is closed. The same goes for a mutating RPC that ends in `421` with the
+  reason `space_ownership_lost`. Ordinary requests share a 64-socket keep-alive
+  pool per peer. SSE and NDJSON streams, file and export downloads, large
+  uploads and `/collab` use unpooled connections, and internal RPCs have a pool
+  of their own. A request that waits too long for a socket fails with `503`.
+  Shutdown cuts the relayed streams that are still open.
+- **Anonymous capability routes** allow 120 requests per minute per address on
+  each surface separately: files, artifacts, share links, forms, Teams cards and
+  link previews (`capabilityRateBucket` in `server/cluster/routeConfig.ts`).
+- **Teams card images** are signed with an HKDF key. URLs signed with the
+  earlier `SHA-256` key are still accepted; they expire 30 days after signing.
+- **Socket revocation recheck.** Open `/collab` (session, share, and anonymous
+  public table sockets with read-only `makeSilentViewer`) and `/events` sockets
+  are judged again on the pod that holds them. A relayed `/collab` socket ends on
+  the space's owner, so `server/collabAccess.ts` covers it like a local one:
+  every pod LISTENs for `folio_access_changed` (migration 082, `treeSignal.ts`)
+  and asks again every 60 s for what no trigger sees, such as a session revoked
+  on another pod. That check closes a `/collab` socket that may do less than it
+  was given with `4403` (`ACCESS_CHANGED_CLOSE_CODE`), also when the reason is an
+  ended session. `4401` (`SESSION_ENDED_CLOSE_CODE`) comes from
+  `server/liveConnections.ts`, when the pod that holds the socket ends the
+  session or disables the account itself, and from `/events`, which checks its
+  sessions every 60 s. A page out of the index closes the sockets of public
+  visitors; sessions and share links are judged where the page last was.
+- **Fence** (`fencePod` / active-active pod fence): drops rooms (sockets
+  detached first, so no save runs; `ydoc_state` is never written or deleted),
+  `/events` sockets, assistant runs (their rows are guarded by `pod_id`), warm
+  slots, Codex runs (the shutdown signal is re-armable), timers and caches,
+  then re-registers under a new pod id once PostgreSQL answers. It never exits
+  the process. A collab room's saves are bound to the lease generation it
+  opened under, so a save stuck across a fence and a later re-election cannot
+  write under the new term.
+- **Acquisition** (`server/cluster/recovery.ts`): in `hot-standby`
+  (`acquireAllSpaces`), runs before `/readyz` turns 200; in `active-active`
+  (`acquireSingleSpace`), runs per space on claim. Reconciles dead-pod
+  in-flight writes, interrupted deletes and trash restores, broken mounts,
+  stale `.git` locks (moved to `<gitDir>/folio-stale-locks/`), interrupted
+  merges, parked restricted files (`git.recoverHeld`), and scans the space. A
+  PostgreSQL-only 7-step sweeper (`server/cluster/sweeper.ts`) and
+  `reconcileAbandonedCreations` clean expired pod rows, dead `creating = true`
+  reservations, and orphaned claims under a single-runner advisory lock. A
+  reservation with `creating_dir_owned = false` never deletes a directory that
+  has files; an empty one is removed with a non-recursive `rmdir`. Deleting a
+  space keeps its `artifact_state`, `page_text_backups` and
+  `page_change_history` rows, so a restore from the trash finds them.
+- **Git sync of spaces nobody owns (active-active).** The periodic fetch runs
+  on the owner. Every ready pod looks once a minute for up to 25 spaces with a
+  Git remote and no live owner and acquires them (`acquireUnownedRemoteSpaces`),
+  so pulls and pushes resume after a restart without anybody opening a page.
 - **Version gate.** Each pod registers its migration count, highest migration
   and code version in `cluster_pods`. A live newer pod makes older ones step
   down (`draining`, then `outdated`, `/readyz` 503) so migrations never run
-  under an older writer; the lease claim and `withBootLock` share the advisory
-  key `folio:boot`. If the newer pod dies before committing a migration, the
-  older ones go back to `standby` once its row expires. A migration this build
-  does not know in `schema_migrations` keeps it outdated for good; a pod that
-  boots in that state serves only the probes.
+  under an older writer; in `active-active`, an `outdated` pod returns `503`
+  on every non-probe route (including `kind: 'none'` routes like
+  `/api/auth/state`) while `/healthz` stays `200`. If the newer pod dies before
+  committing a migration, older pods recover automatically (`standby` or
+  `ready`) once its row expires. In `active-active`, the boot-lock step checks
+  again that no live older pod serves or holds a space. A pod whose own
+  migrations are missing (after a fence, or when the newer pod died) goes back
+  to `starting`, runs them beside its lease renewal, and claims spaces only once
+  they are applied. An `outdated` pod starts another drain pass on each renewal
+  until it owns no space. A migration this build does not know in
+  `schema_migrations` keeps it outdated for good.
 - **Handover drain** (`SIGTERM` or step-down), bounded by the handover
   timeout: stop timers, wait for admitted requests, interrupt assistant runs,
   flush and close rooms, commit dirty spaces without pushing, release the
-  lease with `NOTIFY folio_cluster`. If acquisition cannot be interrupted in
-  time or the drain fails, the process exits without releasing and the lease
-  expires. Each lease transaction stays on one connection through commit.
-  HTTP requests keep their admission generation even if the pod is elected again.
-- **Late writes** (`server/cluster/lateWrite.ts`). A fenced leader stalled on a
+  lease with `NOTIFY folio_cluster` / `folio_bus`. In `active-active`, a space
+  is released only when each of its rooms reached its file or `ydoc_state`.
+  `collab.flushSpace` retries within the budget; after that the drain fails, the
+  pod keeps the space and the room state, and the next drain tries again (at
+  `SIGTERM` the pod fences itself and exits with code 1). At `SIGTERM` the drain
+  waits up to 40% of the budget for the requests running in a space; one that
+  still runs after the flush, a slow download included, also ends in that fence
+  and exit code 1, and so does a pod that is fenced when the shutdown starts or
+  loses its lease during it. An `outdated` pod waits at most 20% (5 s) and
+  releases the space over it; at `SIGTERM` it waits for such requests for the
+  rest of the budget, and exits with code 1 only if one still runs then. If
+  acquisition cannot be
+  interrupted in time or the drain fails, the process exits without releasing
+  and the lease expires.
+- **Late writes** (`server/cluster/lateWrite.ts`). A fenced pod stalled on a
   hard NFS mount can finish a write long after it lost the lease. Every
-  mutation under `data/repos` (the `writeFileAtomic` hook and the
-  `renameRepoPath`, `copyRepoPath`, `removeRepoPath`, `replaceRepoDir`
-  wrappers) is recorded in `page_inflight_writes` under the live term before it
-  touches the disk, and cleared with the file's lossless generation
-  (`page_file_generations`, bytes up to 4 MiB) only while that term is live. A
-  row of an older term is a write that may still land: readers, closed-page
-  edits, room opens, the scan, every commit and every push repair the file from
-  its generation when they meet those bytes. `cluster_accepted_hashes` keeps a
-  deliberate revert to the same bytes from being taken for the stale write;
-  contaminated local commits are rebuilt (never amended) before a push.
-  Migration 079 records the source of each tracked rename and the parked
-  directory of a bundle swap. Recovery restores interrupted swaps before
-  interpreting missing files as deletions. Only the instance lease determines
-  who can take over, even if a pod heartbeat expires first.
+  mutation under `data/repos` is recorded in `page_inflight_writes` under the
+  live term before it touches disk, and cleared with the file's lossless
+  generation (`page_file_generations`, bytes up to 4 MiB) only while that term
+  is live. Rows of older terms are repaired from their generation on read,
+  edit, room open, scan, commit, and push. `cluster_accepted_hashes` keeps a
+  deliberate revert from being mistaken for a stale write; contaminated local
+  commits are rebuilt (never amended) before a push.
 - **Probes.** `/healthz` (and `/api/health`) is always 200. `/readyz` is 200
-  only for the active leader with PostgreSQL reachable; everything else gets
+  for the active leader in `hot-standby`, or for every `ready` pod in
+  `active-active`, when PostgreSQL answers within 2 s; everything else gets
   `503` with `Retry-After: 2`, probes excepted.
 - **Mount options** are checked at boot: NFS/EFS needs `hard` and `actimeo=0`
   (or `noac`, or the four `ac*=0`); `cifs`, `smb3`, `s3fs`, `gcsfuse`, `rclone`
   are refused; CephFS and local filesystems pass.
-- **First activation** (from a build without migration 078) needs one full
-  stop: scale the old Deployment to 0 (or use `Recreate`), then start the
-  hot-standby pods. Older builds have no lease and no version gate.
-- **Kubernetes rollouts.** Standbys answer `/readyz` 503, so the Service routes
-  to the leader only. A 2-replica Deployment with `maxUnavailable: 1,
-  maxSurge: 1` completes **version upgrades** (the gate steps the old leader
-  down). A **same-version** restart (`rollout restart`, a ConfigMap or Secret
-  change) or a **rollback** stalls with `maxUnavailable: 1`: the one ready pod
-  is the leader and the new standbys never become ready. Use `strategy:
-  Recreate` or `maxUnavailable: 100%, maxSurge: 1`, with
+- **First activation** (from a build without migration 078, or switching
+  between `hot-standby` and `active-active`) needs one full stop: scale the old
+  Deployment to 0 (or use `Recreate`), then start the new pods.
+- **Kubernetes rollouts.** In `hot-standby`, standbys answer `/readyz` 503 so
+  same-version restarts need `Recreate` or `maxUnavailable: 100%, maxSurge: 1`.
+  In `active-active`, all ready pods answer `/readyz` 200 so rolling restarts
+  drain spaces cleanly one pod at a time; set
   `terminationGracePeriodSeconds >= ceil(handover timeout / 1000) + 15` (45 s
-  by default), or send `SIGTERM` to the leader.
+  by default).
 - **PostgreSQL failover.** A database failover longer than `TTL - margin`
-  fences the leader and runs a full handover, by design.
+  fences affected pods and triggers handover, by design.
 - Failure tests: `server/cluster/failover.integration.test.ts` (two real
-  server processes, one PostgreSQL schema, a TCP proxy per pod for network
-  cuts) and `deploy/cluster-test/` (Docker Compose, real network disconnects,
-  usable against an NFS or CephFS volume for a soak).
-  `FOLIO_CLUSTER_TEST_STALL_WRITE=<marker>=<ms>` holds a write carrying the
-  marker between its record and its disk write; test use only.
+  `hot-standby` processes with per-pod PG TCP proxies),
+  `server/cluster/activeActive.integration.test.ts` (two real `active-active`
+  processes over mTLS), and `deploy/cluster-test/run.mjs` (Docker Compose
+  harness supporting both default `hot-standby` and `--mode active-active`,
+  usable against an NFS or CephFS volume with `--soak`).
+  `FOLIO_CLUSTER_TEST_STALL_WRITE=<marker>=<ms>` and
+  `FOLIO_CLUSTER_TEST_RECHECK_INTERVAL_MS=<ms>` are test-only failpoints gated
+  behind `FOLIO_CLUSTER_ALLOW_TEST_FAILPOINTS=1`.
 
 ### Offline
 
@@ -821,9 +990,89 @@ without their access rules.
   directory, the directory first), then deletes the row; a failed removal is
   logged and the row stays. The self-heal in `requireTrashContent` drops a row
   only when every owned path is confirmed gone (`ENOENT`).
+- Restore: `trash_items.restoring` (migration 081) is the one record of a
+  restore in progress, in every mode. It is committed before anything moves and
+  holds the destination, the page rules, the ids and the sidecars, so that every
+  scan can finish the restore (`server/trash/restoring.ts`). A stopped restore is
+  taken back (nothing arrived) or finished (it arrived) by the next start, the
+  next attempt or, in active-active, the pod that acquires the space
+  (`settlePendingRestores(space)`). A space restore first reserves its slug with
+  a `creating` row, as a creation does, in the transaction that writes the
+  marker; the row goes live in one transaction with
+  its members and rules, and the same transaction marks the item `committed`.
+  `reconcileAbandonedCreations` and `registerReposOnBoot` leave the target of a
+  marked space item alone.
+- Item lock: `withRestoreLock` (`server/trash/restoreLock.ts`), a PostgreSQL
+  session lock per item, held by restore and abandon-restore in every mode, and
+  in active-active also by a purge and by a deletion while its files move,
+  because a purge runs there on a pod that does not own the space. A busy item
+  answers `409`; "empty the trash" skips it. The lock dies with its holder's
+  connection, so no sweeper step clears it. A holder that loses the connection
+  stops before its next move or delete (`lock.assertHeld()`, asked again right
+  before the rename itself) and answers `503`. There is one exception: a
+  deletion whose last move is already done completes
+  (`whileMovingToTrash`, `server/storage.ts`), because a `503` there would leave
+  a page in the index without its file. An unfinished restore keeps its marker
+  and is settled later. A page deletion stopped between the page and its
+  children directory takes the lock again and moves the page back (`503`). When
+  a purge removed the page meanwhile, it finishes: the children go to the trash
+  as a folder item, which a restore brings back without the page. If it cannot
+  get the lock, the page stays in the trash and leaves the index
+  (`dropPartlyDeletedPage`). In both cases the children take over the page's own
+  rule: one without a rule gets a copy of it, one with a rule keeps only what
+  both rules allow (`rulesBelowRemovedPage`).
+- Rules that are merged into one (`intersectAccessRules`: the case above, and a
+  page restored where a restricted ancestor no longer covers it) give each
+  person and each group named in all of them the lowest role. The owner of a
+  rule can always edit, so the merged one goes to a person who is an editor in
+  all of them, as owner or by a grant to them (a grant to a group does not
+  count): the owner of the page's own rule, or else the first by user id. When
+  there is no such person, the owner of the topmost rule of the merge gets it
+  (for a restored page, the rule it inherited, itself merged at the deletion when
+  there were several restricted pages above), because
+  `page_access.owner_id` cannot be null. That is the one case in which a merge
+  gives somebody more than they had: that owner can edit the page even if its
+  own rule let them only read it, or kept them out.
+- The ids that are not in the files (PDF, Office, canvas, base, artifact, and a
+  document that carries no id or one another page holds) go into the trash item
+  of every deletion (`snapshotIndexOnlyIds`), so those pages keep them when the
+  item is restored, also under another name.
+- A copy that is refused or fails removes the files, folders, property sidecars,
+  index rows and access rules it created, within a space (`copyPageInternal`)
+  and into another one (`materializeCrossSpaceCopy`), both through
+  `removedOnFailure` (`server/storage.ts`). When one of these steps fails, the
+  rules stay.
+- The access rules of a copy are committed before its first file is written
+  (`closeCopiesFirst`): one for each page whose original is closed, by its own
+  rule or by one above it, owned by the person who copies. As soon as one page
+  of the copy is closed, a page file the index does not know gets a rule too,
+  except where the scan never indexes one (below an `assets` or a dot folder).
+  The last step replaces them, in one transaction, with the rules the finished
+  copy needs (`dropCopyRules`). A page the scan could not index keeps its rule,
+  and so do the pages below it: inheritance needs its index row. A
+  killed process, or a pod that loses the space in the middle, cleans nothing
+  up: such a pod may not touch the volume any more, nor the rows of the space.
+  The rules are there already, so the next scan indexes the pages that were
+  written with their restriction. A page whose id is in its file is matched by
+  id; for the others the scan takes the id of the rule that waits at the path
+  (`page_access.last_path`, `resolveIndexOnlyId`). The part that was written
+  stays until somebody deletes it. The rules of pages that were never written
+  stay in the table without a page, and Git leaves out whatever is created at
+  such a path later (`server/gitRestricted.ts` follows `last_path`).
+- A folder is never copied into itself, also not by way of a link inside the
+  repository: `assertCopyInsideRepos` compares the real paths before anything
+  is written, in every mode. A copy goes to the real path of its target folder
+  (`copyParentDir`), the only one a full scan indexes, and leaves out a children
+  folder that is a link. That path is refused inside an artifact, in a folder the
+  scan skips, and in `.agent` unless the request named it. A page reached through
+  a linked folder is not copied with its children (`assertRealFolder`).
+- An item with a marker is never purged. `POST /api/trash/:id/abandon-restore`
+  (instance administrator, browser session) moves what had arrived back to the
+  trash and clears the marker.
 - Locks: a restore or a purge takes `withSpaceLock` on the row's space once
-  and re-reads the row under it; `emptyTrash` and the retention purge lock row
-  by row, so a long purge never outlives the lock's 10 s TTL.
+  (not a purge or a space restore in active-active, where the pod need not own
+  that slug) and re-reads the row under it; `emptyTrash` and the retention purge
+  lock row by row, so a long purge never outlives the lock's 10 s TTL.
   `withSpaceLock` is not reentrant: a nested acquire on the same space waits
   out `waitMs` and fails with `503`. It always takes an in-process FIFO mutex
   per space (`server/spaceLock.ts`), then the Redis lock when Redis is ready,
@@ -843,14 +1092,21 @@ without their access rules.
 - Crash after the insert, before the move: the row points at nothing. For a
   page, the self-heal drops it on the next restore attempt. For a space, the
   trash lists a live space as deleted until a restore attempt or a purge
-  removes the row.
+  removes the row. In active-active both answer `409` while the space is live
+  ("empty the trash" skips the item), and the next acquisition of the space
+  removes the row (`server/cluster/recovery.ts`, step 3).
 - Crash between the repository move and `DELETE FROM spaces`, or any space
   deletion (a trash row of `kind = 'space'`) logged with `keeping trash row`
   while the space is still listed: the `spaces` row may still be live while
-  its repository sits in the trash. Recover by deleting the `spaces` row if
-  it is still there, then restoring the item from the trash; a restored
-  space comes back in direct mode, so set the agent mode again if it was
-  review.
+  its repository sits in the trash. In active-active the next acquisition of
+  the space recognizes this (`INTERRUPTED_SPACE_DELETION_SQL`: the trash row is
+  not older than the `spaces` row, which tells it from an earlier space of the
+  same slug), marks the space `deleting`, and the sweeper finishes; until then
+  the item cannot be purged or restored. In the other modes recover by deleting
+  the `spaces` row if it is still there, then restoring the item from the trash.
+  The space comes back in the agent mode its snapshot holds; only an older
+  snapshot without `agentWriteMode` comes back in direct mode, so set the mode
+  again there if it was review.
 
 **Link previews** (`server/pageMeta.ts`): link-preview bots read the raw HTML
 and never run the app's JavaScript, so `index.html` is rewritten per request
@@ -888,7 +1144,8 @@ added to this list and to `docs/INSTALL.md`.
 - **Inheritance has no table.** Ancestors come from the page path, so moves,
   renames, Git sync, trash and restore need no upkeep. Copies, duplicates and
   templates of a page restricted through its parent get their own restriction
-  at the root; a page restored from the trash never comes back more open.
+  at the root; a page restored from the trash keeps the restrictions it had
+  (the one exception is the owner of a merged rule, see `intersectAccessRules`).
   `npm run access:inherit-report` (`server/tools`, read-only) lists who loses
   which page when an installation upgrades to inheritance.
 - **Groups** (`groups`, `group_members`, `space_group_roles`, a group grant on
@@ -1213,16 +1470,29 @@ PostgreSQL, not in Git.
   session advisory lock keyed by `folio:boot` and `current_schema()`, held on a
   connection that also runs the migrations. Losing that session rolls back
   the active migration. The lock covers migrations, `recoverAfterRestart`,
-  `syncEnvProviders`, `prepareSpacesRegistry` and `importJsonIfNeeded`, and is
-  released before routes, Redis, askpass, `app.listen` and `runBootScan`. A
+  `syncEnvProviders`, `reconcileAbandonedCreations`,
+  `reconcileDeletingSpacesOnOffBoot`, `migrateLegacyGitCredentials`,
+  `prepareSpacesRegistry` and `importJsonIfNeeded`, and is released before
+  routes, Redis, askpass, `app.listen` and `runBootScan`. A
   waiter gives up after 120 s with a `boot lock timed out` error (SQLSTATE
   `55P03`). `migrateOnClient` takes no lock itself: its callers (server
   boot, the `db/migrate.ts` script) hold the boot lock around it. New startup
   work that writes shared state goes inside the lock; anything slow or not
-  needed before listen stays outside it. In cluster mode the boot lock covers
+  needed before listen stays outside it. In `hot-standby`, the boot lock covers
   PostgreSQL work only (migrations, the secret fingerprint, the SSO sync); every
-  step that touches `data/` runs on lease acquisition instead
-  (`server/cluster/recovery.ts`), and the lease claim takes the same advisory key.
+  step that touches `data/` (including `migrateLegacyGitCredentials`,
+  `prepareSpacesRegistry`, `importJsonIfNeeded` and `backfillTrashFromDisk`)
+  runs on lease acquisition instead (`server/cluster/recovery.ts`), and the
+  lease claim takes the same advisory key. In `active-active`, non-superseded
+  boots run the one-shot shared startup steps (`migrateLegacyGitCredentials`,
+  `prepareSpacesRegistry`, `importJsonIfNeeded`, `backfillTrashFromDisk`) under
+  `withBootLock` once migrations succeed, while superseded pods skip these
+  steps and never touch `data/`. `CODEX_RUN_ROOT` defaults to a pod-local path
+  under `os.tmpdir()` in `active-active` mode (or an operator-mounted
+  `emptyDir`) so one pod's startup cleanup never removes another pod's active
+  Codex runs; if `CURSOR_AGENT_WORKSPACE_ROOT` is pointed at an `emptyDir`, it
+  must use the same path across every pod so Cursor conversation resume matches
+  the recorded `cwd`.
 - Cluster mode: a file under `data/repos` changes only through
   `writeFileAtomic` or the `lateWrite.ts` wrappers (`renameRepoPath`,
   `copyRepoPath`, `removeRepoPath`, `replaceRepoDir`);
@@ -1567,17 +1837,12 @@ Each of these was a real defect. They are here so that nobody pays twice.
 
 ## Known gaps
 
-**Hot standby (#39 stage 2)**
+**Clustering (#39 stages 2 and 3)**
 
-- Trash restores (`server/trash/service.ts`) still move files with raw
-  renames, pending Stage 1 item 8: a restored file is adopted by the next scan
-  rather than fenced by the lease.
-- Until Stage 1 item 4 (one git spawn helper with process groups), a fence
-  stops git timers and aborts a sync between phases, but a `git` child already
-  running is bounded only by its timeout.
-- One leader serves everything: no per-space ownership, no relay between pods
-  (stage 3), and the in-process limits (public-site downloads, Folio AI
-  questions, demo limits) stay per pod (stage 4).
+- `active-active` mode is experimental; graduating it to production support,
+  cross-pod `/events` notification fan-out, and shared public-site host cache
+  invalidation are deferred to Stage 4.
+- Rotating `FOLIO_SECRET` in cluster mode requires stopping all pods first.
 - For files larger than 4 MiB, recovery uses Git `HEAD` only when its bytes
   match the recorded generation hash. If the accepted bytes are unavailable,
   the guarded read fails with 503 and the repair stays pending. Restore the

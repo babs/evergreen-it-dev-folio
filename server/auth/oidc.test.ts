@@ -8,12 +8,16 @@
  * token response the test chose.
  */
 import { createHash, randomBytes } from 'node:crypto';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import * as fastifyCookieModule from '@fastify/cookie';
 import { SignJWT, exportJWK, generateKeyPair, type CryptoKey, type JWK } from 'jose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { configureCluster } from '../cluster/index.js';
+import type { ClusterConfig } from '../cluster/config.js';
 import { setUpTestSchema, deleteTestSpace } from '../db/testSchema.js';
 import { query, queryOne } from '../db/pool.js';
 import { HttpError } from '../errors.js';
@@ -25,7 +29,7 @@ import { hashPassword } from './passwords.js';
 import * as store from './store.js';
 import * as session from './session.js';
 import * as providers from './providers.js';
-import { __setOidcFetchForTests, mapClaims, signFlow, verifyFlow, registerOidcRoutes } from './oidc.js';
+import { __setOidcFetchForTests, clientConfigFor, mapClaims, signFlow, verifyFlow, registerOidcRoutes } from './oidc.js';
 import { registerProtectedAuthRoutes, registerPublicAuthRoutes } from './routes.js';
 import { registerAuthProviderRoutes } from './providerRoutes.js';
 
@@ -640,5 +644,126 @@ describe('mapClaims / env parsing (pure)', () => {
     expect(out.has('broken')).toBe(false);
     // An empty GOOGLE_ALLOWED_DOMAINS lets nobody new in, as before.
     expect(out.get('google')).toMatchObject({ legacyGoogle: true, jitEnabled: false, allowedDomains: [] });
+  });
+});
+
+describe('OIDC discovery SSRF guard (010-AC3)', () => {
+  const clusterCfg = (overrides: Partial<ClusterConfig> = {}): ClusterConfig => ({
+    mode: 'active-active',
+    leaseTtlMs: 10_000,
+    renewIntervalMs: 3_000,
+    leaseMarginMs: 1_500,
+    handoverTimeoutMs: 25_000,
+    mountCheck: 'off',
+    codeVersion: '0.0.0-test',
+    secretFingerprint: 'e'.repeat(64),
+    internalPort: 4872,
+    internalBind: '0.0.0.0',
+    advertiseAddr: '10.0.0.1:4872',
+    mtls: null,
+    publicUrl: 'https://folio.example.com',
+    trustProxyCidrs: ['10.0.0.0/8'],
+    internalAllowlist: [],
+    allowGitSsh: false,
+    trustOperatorProxyDns: false,
+    pdfMaxConcurrent: 2,
+    ...overrides,
+  });
+
+  const makeProvider = (id: string, issuer: string): providers.AuthProvider => ({
+    id,
+    slug: id,
+    kind: 'oidc',
+    displayName: 'Test IdP',
+    issuer,
+    clientId: 'folio',
+    clientSecret: undefined,
+    hasClientSecret: false,
+    scopes: 'openid email profile',
+    allowedDomains: [],
+    jitEnabled: false,
+    jitDefaultSpaces: {},
+    enforceSso: false,
+    claimMapping: { email: 'email', name: 'name', groups: 'groups' },
+    groupSync: { enabled: false, mode: 'name', mapping: {}, createMissing: false, allow: '' },
+    saml: null,
+    enabled: true,
+    legacyGoogle: false,
+    source: 'db',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  it('blocks metadata and non-allowlisted loopback issuers in cluster mode, and permits allowlisted non-internal ports', async () => {
+    let hits = 0;
+    let issuerOrigin = '';
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      if (req.url === '/.well-known/openid-configuration') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            issuer: issuerOrigin,
+            authorization_endpoint: `${issuerOrigin}/authorize`,
+            token_endpoint: `${issuerOrigin}/token`,
+            jwks_uri: `${issuerOrigin}/jwks`,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    issuerOrigin = `http://127.0.0.1:${port}`;
+
+    const expectRejectMatching = async (fn: () => Promise<unknown>, pattern: RegExp) => {
+      let caught: unknown;
+      try {
+        await fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      const cause = (caught as { cause?: unknown })?.cause;
+      const combined = [caught instanceof Error ? caught.message : String(caught), cause instanceof Error ? cause.message : String(cause ?? '')].join(' | ');
+      expect(combined).toMatch(pattern);
+    };
+
+    try {
+      __setOidcFetchForTests(undefined);
+
+      // Metadata blocked even in off mode (both https and http when allow-http is set).
+      configureCluster(null);
+      await expectRejectMatching(() => clientConfigFor(makeProvider('meta-https', 'https://169.254.169.254')), /metadata/);
+      const prevAllowHttp = process.env.FOLIO_OIDC_ALLOW_HTTP;
+      process.env.FOLIO_OIDC_ALLOW_HTTP = '1';
+      try {
+        await expectRejectMatching(() => clientConfigFor(makeProvider('meta-http', 'http://169.254.169.254')), /metadata/);
+      } finally {
+        if (prevAllowHttp === undefined) delete process.env.FOLIO_OIDC_ALLOW_HTTP;
+        else process.env.FOLIO_OIDC_ALLOW_HTTP = prevAllowHttp;
+      }
+
+      // Cluster mode without allowlist blocks loopback without hitting the server.
+      configureCluster(clusterCfg({ internalAllowlist: [] }));
+      await expectRejectMatching(() => clientConfigFor(makeProvider('loop-blocked', issuerOrigin)), /private|local/);
+      expect(hits).toBe(0);
+
+      // Cluster internal port remains blocked even when 127.0.0.1 is allowlisted.
+      configureCluster(clusterCfg({ internalPort: port, internalAllowlist: ['127.0.0.1'] }));
+      await expectRejectMatching(() => clientConfigFor(makeProvider('internal-port', issuerOrigin)), /internal port/);
+      expect(hits).toBe(0);
+
+      // Allowlisted loopback on a non-internal port succeeds.
+      configureCluster(clusterCfg({ internalPort: 4872, internalAllowlist: ['127.0.0.1'] }));
+      const cfg = await clientConfigFor(makeProvider('loop-allowed', issuerOrigin));
+      expect(cfg.serverMetadata().issuer).toBe(issuerOrigin);
+      expect(hits).toBe(1);
+    } finally {
+      configureCluster(null);
+      __setOidcFetchForTests(undefined);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

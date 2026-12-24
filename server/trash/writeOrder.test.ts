@@ -18,6 +18,8 @@ import * as authStore from '../auth/store.js';
 import * as pool from '../db/pool.js';
 import { closeRedis, getRedis, isRedisReady } from '../db/redis.js';
 import * as propsSidecar from '../propsSidecar.js';
+import * as spaceFs from '../cluster/spaceFs.js';
+import { runSweeperOnce } from '../cluster/sweeper.js';
 import type { User } from '../../shared/contracts.js';
 import { backfillTrashFromDisk } from './backfill.js';
 import { emptyTrash, purgeTrashItem, restoreTrashItem, type TrashRow } from './service.js';
@@ -266,7 +268,8 @@ describe('trash write order and space locks', () => {
       expect(await rowById(h.row.id)).toBeDefined();
       expect(await exists(h.src)).toBe(true);
     }
-    const listedAll = () => seen.some((c) => c.sql === 'SELECT * FROM trash_items ORDER BY deleted_at');
+    const listedAll = () =>
+      seen.some((c) => c.sql.startsWith('SELECT * FROM trash_items') && c.sql.includes('ORDER BY deleted_at'));
 
     it('emptyTrash(space) waits, then purges row and files together', async () => {
       const h = await heldDelete('empty');
@@ -372,7 +375,7 @@ describe('trash write order and space locks', () => {
 
   describe('deleteSpace undoes a failed step', () => {
     const isTrashInsert = (sql: string) => sql.includes('INSERT INTO trash_items');
-    const isSpaceDelete = (sql: string) => sql.startsWith('DELETE FROM spaces WHERE slug');
+    const isSpaceDelete = (sql: string) => sql.startsWith('UPDATE spaces SET deleting = true WHERE slug');
 
     async function expectSpaceLive(slug: string): Promise<void> {
       expect(await storage.spaceExists(slug)).toBe(true);
@@ -392,6 +395,16 @@ describe('trash write order and space locks', () => {
       await expectSpaceLive(slug);
       // A server-reported error leaves the connection healthy: back to the pool.
       if (step === 'delete') expect(clientLog).toEqual(['connect', 'release']);
+    });
+
+    it('a space whose repository is missing: ENOENT, no trash row, no empty trash directory', async () => {
+      const slug = await makeSpace('missing-repo');
+      trashBefore = await listTree(root);
+      await realFs.rm(storage.getRepoDir(slug), { recursive: true });
+      await expect(storage.deleteSpace(slug, admin.id)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await storage.spaceExists(slug)).toBe(true);
+      expect(await rowsFor(slug)).toEqual([]);
+      expect(await listTree(root)).toEqual(trashBefore);
     });
 
     it('a database out of reach before the move leaves the space live, no trash row, nothing in the trash', async () => {
@@ -427,6 +440,25 @@ describe('trash write order and space locks', () => {
       expect(await storage.spaceExists(slug)).toBe(false);
       expect(await rowsFor(slug)).toHaveLength(1);
       expect(clientLog).toEqual(['connect', 'destroy']);
+    });
+
+    it('a hot-standby sweeper that removes the marked space first: deleteSpace succeeds, the trash row and repo stay', async () => {
+      const slug = await makeSpace('swept');
+      let swept = 0;
+      onQuery(
+        (sql) => sql.startsWith('DELETE FROM spaces WHERE slug'),
+        async (sql, params) => {
+          swept = (await runSweeperOnce({ query: async (q: string, p?: unknown[]) => ({ rows: await query(q, p) }) } as never, 'leader', { mode: 'hot-standby' })).spacesDeleted;
+          return query(sql, params);
+        },
+      );
+      await storage.deleteSpace(slug, admin.id);
+      expect(swept).toBe(1);
+      expect(await storage.spaceExists(slug)).toBe(false);
+      const rows = await rowsFor(slug);
+      expect(rows).toHaveLength(1);
+      expect(await exists(path.join(root, rows[0].trash_path, '.git'))).toBe(true);
+      expect(await exists(storage.getRepoDir(slug))).toBe(false);
     });
 
     it('a connection dropped during the DELETE keeps the row and the moved repo, and destroys the client', async () => {
@@ -507,7 +539,7 @@ describe('trash write order and space locks', () => {
         throw error('connection lost after commit');
       });
       vi.mocked(pool.queryOne).mockImplementation((async (sql: string, params?: unknown[]) => {
-        if (sql === 'SELECT 1 FROM spaces WHERE slug = $1') throw forced('check failed');
+        if (sql === 'SELECT 1 FROM spaces WHERE slug = $1 AND NOT deleting') throw forced('check failed');
         return recordingQueryOne(sql, params);
       }) as typeof pool.queryOne);
       await expect(storage.deleteSpace(slug, admin.id)).rejects.toThrow(/forced, connection lost after commit/);
@@ -588,14 +620,20 @@ describe('trash write order and space locks', () => {
       const spaceRoot = storage.getSpaceDir(slug);
       await propsSidecar.putSidecarText(spaceRoot, page.path, 'status: draft\n');
       let failed = 0;
-      vi.mocked(fs.readFile).mockImplementation((async (p: Parameters<typeof realFs.readFile>[0], opts?: Parameters<typeof realFs.readFile>[1]) => {
+      const origOpenRead = spaceFs.openRead;
+      const openSpy = vi.spyOn(spaceFs, 'openRead').mockImplementation(async (p) => {
         if (failed === 0 && String(p).endsWith(`${page.path}${propsSidecar.SIDECAR_SUFFIX}`)) {
           failed++;
           throw forced('read sidecar');
         }
-        return realFs.readFile(p, opts);
-      }) as typeof realFs.readFile);
-      const trashId = await storage.deletePage(page.id, admin.id, allowDelete);
+        return origOpenRead(p);
+      });
+      let trashId: string;
+      try {
+        trashId = await storage.deletePage(page.id, admin.id, allowDelete);
+      } finally {
+        openSpy.mockRestore();
+      }
       expect(failed).toBe(1);
       const row = (await rowById(trashId))!;
       const saved = ((row.payload as { props?: Array<{ path: string }> } | null)?.props ?? []).map((p) => p.path);

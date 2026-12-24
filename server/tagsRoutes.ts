@@ -12,6 +12,7 @@ import { renameTagBodySchema } from '../shared/contracts.js';
 import { recordAudit } from './audit.js';
 import { userViewer } from './accessSql.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { notFound } from './errors.js';
 import { clampTagPagesLimit, clampTagPagesOffset, listTagPages, normalizeRenameTags, renameTag } from './tags.js';
 import { parseBody, queryString } from './validate.js';
@@ -29,7 +30,7 @@ function tagOfWildcard(wildcard: string): string | undefined {
 }
 
 export function registerTagRoutes(app: FastifyInstance): void {
-  app.get('/api/spaces/:space/tags/*', async (request: FastifyRequest) => {
+  app.get('/api/spaces/:space/tags/*', clusterRoute({ kind: 'none' }, 'none'), async (request: FastifyRequest) => {
     const { space, '*': wildcard } = request.params as { space: string; '*': string };
     await session.requireSpaceRole(request, space, 'viewer');
     const tag = tagOfWildcard(wildcard);
@@ -39,7 +40,7 @@ export function registerTagRoutes(app: FastifyInstance): void {
     return listTagPages(space, tag, userViewer(request.authUser!), { limit, offset });
   });
 
-  app.post('/api/spaces/:space/tags/rename', async (request) => {
+  app.post('/api/spaces/:space/tags/rename', clusterRoute({ kind: 'param', name: 'space' }, 'member'), async (request) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'editor');
     session.requireWriteScope(request);

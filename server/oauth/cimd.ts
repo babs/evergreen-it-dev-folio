@@ -103,9 +103,10 @@ async function fetchDocument(url: string): Promise<unknown> {
   const bare = parsed.hostname.replace(/^\[|\]$/g, '');
   if (net.isIP(bare) && !isPublicAddress(bare)) throw new ClientMetadataError('client metadata URL points at a non-public address');
   return new Promise((resolve, reject) => {
+    // agent: false: with NODE_USE_ENV_PROXY=1 the global agent hands the name to the proxy and guardedLookup never runs.
     const req = https.request(
       parsed,
-      { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'Folio-OAuth-Client-Metadata/1' }, lookup: guardedLookup, timeout: FETCH_TIMEOUT_MS },
+      { method: 'GET', headers: { accept: 'application/json', 'user-agent': 'Folio-OAuth-Client-Metadata/1' }, lookup: guardedLookup, agent: false, timeout: FETCH_TIMEOUT_MS },
       (res) => {
         if (res.statusCode !== 200) {
           res.resume();

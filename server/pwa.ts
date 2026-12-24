@@ -9,6 +9,7 @@
  * fetched it (a day at most), then deploy the older image.
  */
 import type { FastifyInstance } from 'fastify';
+import { clusterRoute } from './cluster/routeConfig.js';
 
 export function pwaEnabled(): boolean {
   return !['off', '0', 'false'].includes((process.env.FOLIO_PWA ?? '').trim().toLowerCase());
@@ -39,7 +40,7 @@ self.addEventListener('activate', (event) => {
 /** Call before the static plugin so the route wins over the SPA's own /sw.js. */
 export function registerPwaKillSwitch(app: FastifyInstance): void {
   if (pwaEnabled()) return;
-  app.get('/sw.js', async (_request, reply) => reply
+  app.get('/sw.js', clusterRoute({ kind: 'none' }, 'none'), async (_request, reply) => reply
     .header('Cache-Control', 'no-cache')
     .type('application/javascript; charset=utf-8')
     .send(PWA_KILL_WORKER));

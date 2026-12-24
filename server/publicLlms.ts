@@ -21,6 +21,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { PUBLIC_SITE_PATH_PREFIX, type SiteSettings } from '../shared/contracts.js';
 import { isAgentPath } from './agentPath.js';
+import * as cluster from './cluster/index.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { notFound } from './errors.js';
 import { assembleMarkdown, loadAssembleLookups, type AssembleLookups } from './export/markdown.js';
 import { MAX_EXPORT_PAGES } from './export/limits.js';
@@ -31,6 +33,7 @@ import {
   canonicalPageUrl,
   canonicalSiteBase,
   findPublicMovedPage,
+  getPublicSiteMeta,
   getPublicSpace,
   publicHomePageId,
   publicReadablePageIds,
@@ -71,8 +74,25 @@ interface SiteContext {
   readable: Set<string>;
 }
 
+function isSpaceOwnershipLostError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'SpaceOwnershipLostError';
+}
+
 async function siteContext(record: PublicSpace, originFallback: string): Promise<SiteContext | null> {
-  const site = await readSiteSettings(record.slug).catch(() => ({}) as SiteSettings);
+  let site: SiteSettings;
+  if (cluster.clusterConfig()?.mode === 'active-active') {
+    const meta = await getPublicSiteMeta(record.slug);
+    // Fail closed when spaces.public_site_meta IS NULL: never default llms to enabled before scan.
+    site = meta ? meta.settings : ({ llms: false } as SiteSettings);
+  } else {
+    try {
+      site = await readSiteSettings(record.slug);
+    } catch (err) {
+      if (isSpaceOwnershipLostError(err)) throw err;
+      // Fail closed on read error so a failed read never turns llms back on.
+      site = { llms: false } as SiteSettings;
+    }
+  }
   if (!llmsEnabled(record, site)) return null;
   const base = canonicalSiteBase(record, originFallback);
   const [homePageId, readable] = await Promise.all([publicHomePageId(record.slug), publicReadablePageIds(record.slug)]);
@@ -255,7 +275,10 @@ export async function pageMarkdown(record: PublicSpace, pageId: string | null, o
   if (!ctx) return null;
   const id = pageId ?? ctx.homePageId;
   if (!id || id.startsWith('dir:') || !ctx.readable.has(id)) return null;
-  const entry = await storage.getEntry(id).catch(() => undefined);
+  const entry = await storage.getEntry(id).catch((err) => {
+    if (isSpaceOwnershipLostError(err)) throw err;
+    return undefined;
+  });
   if (!entry || entry.space !== record.slug || !MARKDOWN_KINDS.has(entry.kind) || isAgentPath(entry.relPath)) return null;
   return markdownOf(ctx, entry);
 }
@@ -277,8 +300,8 @@ export function registerPublicLlmsRoutes(app: FastifyInstance): void {
       if (out.truncated) reply.header('X-Folio-Llms-Truncated', 'true');
       return reply.header('Cache-Control', out.cache).type(out.type).send(out.body);
     };
-    app.get(suffix, serve);
-    app.get(`${PUBLIC_SITE_PATH_PREFIX}/:slug${suffix}`, serve);
+    app.get(suffix, clusterRoute({ kind: 'site' }, 'public'), serve);
+    app.get(`${PUBLIC_SITE_PATH_PREFIX}/:slug${suffix}`, clusterRoute({ kind: 'param', name: 'slug' }, 'public'), serve);
   }
 
   route('/llms.txt', async (request, record) => {

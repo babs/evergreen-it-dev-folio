@@ -16,6 +16,7 @@
  * Nothing here reads a session. See shared/contracts.ts ("Public sites") for
  * the routes and the three ways a site is reached.
  */
+import { createHash } from 'node:crypto';
 import {
   PUBLIC_SITE_PATH_PREFIX,
   type PublicPrimaryHost,
@@ -25,13 +26,18 @@ import {
 } from '../shared/contracts.js';
 import { restrictionChainSql } from './access/roleSql.js';
 import { isAgentPath } from './agentPath.js';
+import * as cluster from './cluster/index.js';
 import { query, queryOne } from './db/pool.js';
 import { isDemoMode } from './demo.js';
 import { badRequest, conflict, notFound } from './errors.js';
 import * as pageAccess from './pageAccess.js';
 import { publicUrlOrOrigin } from './publicUrl.js';
-import { readSiteCss, readSiteSettings, siteAssetUrl, statSiteAsset } from './spaceAppearance.js';
+import { readSiteCss, readSiteSettings, siteAssetUrl, statSiteAsset, type PublicSiteMetaRecord } from './spaceAppearance.js';
 import * as storage from './storage.js';
+
+function isSpaceOwnershipLostError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'SpaceOwnershipLostError';
+}
 
 export interface PublicSpace {
   slug: string;
@@ -89,15 +95,32 @@ export function siteIndexable(record: Pick<PublicSpace, 'indexing'>): boolean {
 
 /** Every published space (robots.txt / sitemap index of the main host). */
 export async function listPublicSpaces(): Promise<PublicSpace[]> {
-  const rows = await query<PublicSpaceRow>(`SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE visibility = 'public' ORDER BY slug`);
+  const rows = await query<PublicSpaceRow>(
+    `SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE visibility = 'public' AND NOT creating AND NOT deleting ORDER BY slug`,
+  );
   return rows.map(toPublicSpace);
 }
 
 /** The space when it exists AND is published; undefined otherwise (private, instance and unknown look the same). */
 export async function getPublicSpace(slug: string): Promise<PublicSpace | undefined> {
   if (!slug || slug.includes('/') || slug.includes('\\')) return undefined;
-  const row = await queryOne<PublicSpaceRow>(`SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE slug = $1 AND visibility = 'public'`, [slug]);
+  const row = await queryOne<PublicSpaceRow>(
+    `SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE slug = $1 AND visibility = 'public' AND NOT creating AND NOT deleting`,
+    [slug],
+  );
   return row ? toPublicSpace(row) : undefined;
+}
+
+/** PG-cached `.folio/` metadata (`spaces.public_site_meta`), or null when not yet scanned post-085. */
+export async function getPublicSiteMeta(slug: string): Promise<PublicSiteMetaRecord | null> {
+  if (!slug || slug.includes('/') || slug.includes('\\')) return null;
+  const row = await queryOne<{ public_site_meta: PublicSiteMetaRecord | null }>(
+    `SELECT public_site_meta FROM spaces WHERE slug = $1 AND NOT creating AND NOT deleting`,
+    [slug],
+  );
+  const raw = row?.public_site_meta;
+  if (!raw || typeof raw !== 'object') return null;
+  return raw;
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +153,7 @@ export async function publicReadablePageIds(slug: string): Promise<Set<string>> 
 export async function isPublicPage(page: { id: string; space: string; relPath: string }): Promise<boolean> {
   if (isAgentPath(page.relPath) || storage.isUnderTemplates(page.relPath)) return false;
   const row = await queryOne<{ is_public: boolean; restricted: boolean }>(
-    `SELECT (sp.visibility = 'public') AS is_public,
+    `SELECT (sp.visibility = 'public' AND NOT sp.creating AND NOT sp.deleting) AS is_public,
             EXISTS (SELECT 1 FROM (${restrictionChainSql('$1')}) r) AS restricted
        FROM spaces sp
       WHERE sp.slug = $2`,
@@ -208,14 +231,14 @@ export async function resolvePublicSiteByHost(hostHeader: string | undefined | n
     const label = host.slice(0, -(domain.length + 1));
     if (label && !label.includes('.')) {
       const row = await queryOne<PublicSpaceRow>(
-        `SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE public_subdomain = $1 AND visibility = 'public'`,
+        `SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE public_subdomain = $1 AND visibility = 'public' AND NOT creating AND NOT deleting`,
         [label],
       );
       value = row ? toPublicSpace(row) : undefined;
     }
   } else if (host !== domain) {
     const row = await queryOne<PublicSpaceRow>(
-      `SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE public_domain = $1 AND visibility = 'public'`,
+      `SELECT ${PUBLIC_SPACE_COLUMNS} FROM spaces WHERE public_domain = $1 AND visibility = 'public' AND NOT creating AND NOT deleting`,
       [host],
     );
     value = row ? toPublicSpace(row) : undefined;
@@ -321,12 +344,49 @@ export async function publicHomePageId(slug: string): Promise<string | null> {
 /** The payload of GET /api/public/site and GET /api/public/spaces/:slug. */
 export async function buildPublicSiteInfo(record: PublicSpace, mode: PublicSiteInfo['mode'], originFallback: string): Promise<PublicSiteInfo> {
   const homePageId = await publicHomePageId(record.slug);
-  // Appearance lives in the repository (.folio/); a broken file never breaks the site.
-  const site = await readSiteSettings(record.slug).catch(() => ({}) as Awaited<ReturnType<typeof readSiteSettings>>);
-  const css = await readSiteCss(record.slug).catch(() => null);
+  if (cluster.clusterConfig()?.mode === 'active-active') {
+    const meta = await getPublicSiteMeta(record.slug);
+    const site = meta?.settings ?? ({} as Awaited<ReturnType<typeof readSiteSettings>>);
+    const assetUrl = (name: string | undefined): string | null => {
+      if (!name || !meta?.assets) return null;
+      const stat = meta.assets[name];
+      return stat ? siteAssetUrl(record.slug, name, stat.version) : null;
+    };
+    const cssText = meta?.css && meta.css.trim() ? meta.css : null;
+    const cssEtag = cssText ? (meta?.cssEtag || createHash('sha1').update(cssText).digest('hex')) : null;
+    return {
+      space: record.slug,
+      name: record.name,
+      allowDownload: record.allowDownload,
+      allowAssistant: record.allowAssistant,
+      mode,
+      homePageId,
+      instanceUrl: publicUrlOrOrigin(originFallback),
+      title: site.title ?? null,
+      tagline: site.tagline ?? null,
+      lang: site.lang ?? null,
+      logoUrl: assetUrl(site.logo),
+      faviconUrl: assetUrl(site.favicon),
+      cssUrl: cssText && cssEtag ? `/api/public/spaces/${encodeURIComponent(record.slug)}/site.css?v=${cssEtag.slice(0, 12)}` : null,
+      canonicalBase: canonicalSiteBase(record, originFallback),
+      indexing: siteIndexable(record),
+    };
+  }
+  // Appearance lives in the repository (.folio/); a broken file never breaks the site, but lease loss propagates.
+  const site = await readSiteSettings(record.slug).catch((err) => {
+    if (isSpaceOwnershipLostError(err)) throw err;
+    return {} as Awaited<ReturnType<typeof readSiteSettings>>;
+  });
+  const css = await readSiteCss(record.slug).catch((err) => {
+    if (isSpaceOwnershipLostError(err)) throw err;
+    return null;
+  });
   const assetUrl = async (name: string | undefined): Promise<string | null> => {
     if (!name) return null;
-    const stat = await statSiteAsset(record.slug, name).catch(() => null);
+    const stat = await statSiteAsset(record.slug, name).catch((err) => {
+      if (isSpaceOwnershipLostError(err)) throw err;
+      return null;
+    });
     return stat ? siteAssetUrl(record.slug, name, stat.version) : null;
   };
   return {
@@ -360,7 +420,7 @@ export interface SpacePublishState {
 /** The publish settings of a space in ANY visibility (they are kept while a space is not public). Undefined for an unknown space. */
 export async function getSpacePublicSettings(slug: string): Promise<SpacePublishState | undefined> {
   const row = await queryOne<PublicSpaceRow & { visibility: SpaceVisibility }>(
-    `SELECT ${PUBLIC_SPACE_COLUMNS}, visibility FROM spaces WHERE slug = $1`,
+    `SELECT ${PUBLIC_SPACE_COLUMNS}, visibility FROM spaces WHERE slug = $1 AND NOT creating AND NOT deleting`,
     [slug],
   );
   if (!row) return undefined;
@@ -418,7 +478,7 @@ export async function setSpacePublicSettings(slug: string, input: SpacePublicSet
       `UPDATE spaces
           SET public_subdomain = $2, public_domain = $3, public_allow_download = $4, public_allow_assistant = $5,
               public_indexing = $6, public_primary_host = $7
-        WHERE slug = $1`,
+        WHERE slug = $1 AND NOT creating AND NOT deleting`,
       [slug, settings.subdomain, settings.domain, settings.allowDownload, settings.allowAssistant, settings.indexing, settings.primaryHost],
     );
   } catch (err) {

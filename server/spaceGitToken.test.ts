@@ -16,7 +16,7 @@ import { query } from './db/pool.js';
 import { HttpError } from './errors.js';
 import * as session from './auth/session.js';
 import * as storage from './storage.js';
-import { ASKPASS_SCRIPT, hasSpaceToken, removeSpaceToken, setSpaceToken } from './gitCredentials.js';
+import { ASKPASS_SCRIPT, credentialFileName, hasSpaceToken, removeSpaceToken, setSpaceToken } from './gitCredentials.js';
 import { registerRoutes } from './routes.js';
 import { startGitHttpServer, type GitHttpServer } from './testGitHttp.js';
 
@@ -24,8 +24,19 @@ const execFileAsync = promisify(execFile);
 
 /** The token stored for a space, read where the askpass helper reads it. */
 async function storedToken(space: string): Promise<string | undefined> {
-  const creds = JSON.parse(await fs.readFile(path.join(path.dirname(ASKPASS_SCRIPT), 'git-credentials.json'), 'utf8')) as Record<string, { token: string }>;
-  return creds[space]?.token;
+  const dir = path.dirname(ASKPASS_SCRIPT);
+  try {
+    const perSpace = JSON.parse(await fs.readFile(path.join(dir, 'git-credentials', credentialFileName(space)), 'utf8')) as { token?: string };
+    if (perSpace.token) return perSpace.token;
+  } catch {
+    // fall back to legacy file below
+  }
+  try {
+    const creds = JSON.parse(await fs.readFile(path.join(dir, 'git-credentials.json'), 'utf8')) as Record<string, { token: string }>;
+    return creds[space]?.token;
+  } catch {
+    return undefined;
+  }
 }
 
 async function buildApp(): Promise<FastifyInstance> {

@@ -6,8 +6,31 @@
  * per-run schema (CREATE SCHEMA test_xxx + this pool's search_path) without
  * this module needing to know anything about tests.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Client, Pool, type PoolClient } from 'pg';
 import { loadEnv } from '../env.js';
+
+export interface TxStore {
+  client: PoolClient;
+  closed: boolean;
+  space: string;
+  depth: number;
+  savepointSeq?: number;
+}
+
+/** Active spaceTx transaction bound to the current async context (server/cluster/spaceTx.ts). */
+export const txClientAls = new AsyncLocalStorage<TxStore>();
+
+export class SpaceTxClosedError extends Error {
+  constructor(space: string) {
+    super(`Query executed against a closed spaceTx for space "${space}"`);
+    this.name = 'SpaceTxClosedError';
+  }
+}
+
+export function getActiveTxStore(): TxStore | undefined {
+  return txClientAls.getStore();
+}
 
 let pool: Pool | undefined;
 
@@ -92,7 +115,24 @@ export function newClusterLeaseClient(): Client {
   });
 }
 
+/** Runs directly on the pool, bypassing any active txClientAls (for audit, lateWrite, sweeper, coordinator). */
+export async function poolQuery<T extends object = Record<string, unknown>>(text: string, params?: unknown[]): Promise<T[]> {
+  const res = await getPool().query(text, params);
+  return res.rows as T[];
+}
+
+export async function poolQueryOne<T extends object = Record<string, unknown>>(text: string, params?: unknown[]): Promise<T | undefined> {
+  const rows = await poolQuery<T>(text, params);
+  return rows[0];
+}
+
 export async function query<T extends object = Record<string, unknown>>(text: string, params?: unknown[]): Promise<T[]> {
+  const store = txClientAls.getStore();
+  if (store) {
+    if (store.closed) throw new SpaceTxClosedError(store.space);
+    const res = await store.client.query(text, params);
+    return res.rows as T[];
+  }
   const res = await getPool().query(text, params);
   return res.rows as T[];
 }
@@ -109,8 +149,42 @@ export function queryOn(client: PoolClient): Query {
   return async <T extends object>(text: string, params?: unknown[]) => (await client.query(text, params)).rows as T[];
 }
 
-/** Runs `fn` inside a BEGIN/COMMIT, ROLLBACK on throw. */
+/** Runs `fn` inside a BEGIN/COMMIT (or SAVEPOINT when nested inside txClientAls), ROLLBACK on throw. */
 export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const store = txClientAls.getStore();
+  if (store) {
+    if (store.closed) throw new SpaceTxClosedError(store.space);
+    const nextDepth = store.depth + 1;
+    const seq = (store.savepointSeq = (store.savepointSeq ?? 0) + 1);
+    const sp = `sp_${seq}`;
+    await store.client.query(`SAVEPOINT ${sp}`);
+    const nestedStore: TxStore = {
+      client: store.client,
+      get closed() {
+        return store.closed;
+      },
+      set closed(value: boolean) {
+        store.closed = value;
+      },
+      get savepointSeq() {
+        return store.savepointSeq;
+      },
+      set savepointSeq(value: number | undefined) {
+        store.savepointSeq = value;
+      },
+      space: store.space,
+      depth: nextDepth,
+    };
+    try {
+      const result = await txClientAls.run(nestedStore, () => fn(store.client));
+      await store.client.query(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (err) {
+      await store.client.query(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => undefined);
+      await store.client.query(`RELEASE SAVEPOINT ${sp}`).catch(() => undefined);
+      throw err;
+    }
+  }
   const client = await getPool().connect();
   // The pool drops its 'error' listener on checkout: a connection lost mid-transaction would otherwise be an uncaught exception.
   let lost: Error | undefined;

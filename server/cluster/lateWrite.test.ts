@@ -1,18 +1,31 @@
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setUpTestSchema } from '../db/testSchema.js';
-import { getPool, query } from '../db/pool.js';
+import * as pool from '../db/pool.js';
+import { getPool, poolQuery, query } from '../db/pool.js';
 import { REPOS_DIR } from '../reposDir.js';
 import { rawWriteFileAtomic, registerRepoWriteHook, writeFileAtomic } from '../atomicWrite.js';
 import * as git from '../git.js';
-import { parseClusterConfig } from './config.js';
+import { parseClusterConfig, type ClusterConfig } from './config.js';
 import * as cluster from './index.js';
 import type { HeldLease } from './index.js';
 import * as lw from './lateWrite.js';
 import { runGit, runGitBytes } from './gitExec.js';
+import { runWithSpaceContext, SpaceOwnershipLostError } from './spaceContext.js';
+import { spaceTx } from './spaceTx.js';
+
+const execFileAsync = promisify(execFile);
+
+/** Test-fixture-only git helper for pushing/fetching to a local bare temp repo in hot-standby tests. */
+async function fixtureGit(dir: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, { cwd: dir });
+  return stdout;
+}
 
 vi.mock('node:fs/promises', async (original) => ({ ...await original<typeof import('node:fs/promises')>() }));
 
@@ -330,19 +343,19 @@ describe('git provenance (spec §8.3.4)', () => {
     let bare: string | null = null;
     if (withRemote) {
       bare = path.join(tmpRoot, `${s.slug}.git`);
-      await runGit(tmpRoot, ['init', '-q', '--bare', '-b', 'main', bare]);
-      await runGit(s.dir, ['remote', 'add', 'origin', bare]);
+      await fixtureGit(tmpRoot, ['init', '-q', '--bare', '-b', 'main', bare]);
+      await fixtureGit(s.dir, ['remote', 'add', 'origin', bare]);
       if (pushInitial) {
-        await runGit(s.dir, ['push', '-q', 'origin', 'HEAD:main']);
-        await runGit(s.dir, ['fetch', '-q', 'origin']);
+        await fixtureGit(s.dir, ['push', '-q', 'origin', 'HEAD:main']);
+        await fixtureGit(s.dir, ['fetch', '-q', 'origin']);
       }
     }
     const commit = (msg = 'folio:update') => () => git.commitAll(s.dir, msg, author);
     const push = async () => {
       const gate = await lw.beforePush(s.slug, s.dir, 'main', commit());
       if (!gate?.ok) return gate;
-      await runGit(s.dir, ['push', '-q', 'origin', 'HEAD:main']);
-      await runGit(s.dir, ['fetch', '-q', 'origin']);
+      await fixtureGit(s.dir, ['push', '-q', 'origin', 'HEAD:main']);
+      await fixtureGit(s.dir, ['fetch', '-q', 'origin']);
       await lw.afterPush(s.slug, gate);
       return gate;
     };
@@ -426,11 +439,11 @@ describe('git provenance (spec §8.3.4)', () => {
     await writeFileAtomic(s.abs('docs/z.md'), 'Z');
     await lw.commitAllVerified(s.slug, s.dir, () => git.commitAll(s.dir, 'second', author));
     const bare = path.join(tmpRoot, `${s.slug}.git`);
-    await runGit(tmpRoot, ['init', '-q', '--bare', '-b', 'main', bare]);
-    await runGit(s.dir, ['remote', 'add', 'origin', bare]);
+    await fixtureGit(tmpRoot, ['init', '-q', '--bare', '-b', 'main', bare]);
+    await fixtureGit(s.dir, ['remote', 'add', 'origin', bare]);
     const gate = await lw.beforePush(s.slug, s.dir, 'main', () => git.commitAll(s.dir, 'rebuilt', author));
     expect(gate?.ok).toBe(true);
-    await runGit(s.dir, ['push', '-q', 'origin', 'HEAD:main']);
+    await fixtureGit(s.dir, ['push', '-q', 'origin', 'HEAD:main']);
     expect(await blobsOf(bare, 'main', 'docs/p.md')).toEqual(['V2']);
     expect((await runGitBytes(bare, ['show', 'main:docs/z.md'])).toString()).toBe('Z');
   });
@@ -496,6 +509,82 @@ describe('git provenance (spec §8.3.4)', () => {
     await lw.copyRepoPath(s.abs('docs/c.md'), s.abs('docs/d.md'));
     expect(await fs.readFile(s.abs('docs/d.md'), 'utf8')).toBe('C2');
     expect((await gen(s.slug, 'docs/d.md'))?.file_sha256).toBe(sha('C2'));
+  });
+
+  it.each(['inside the space', 'to the trash', 'from the trash'])('a lock of the caller lost while the in-flight rows are written stops the rename and leaves no row (%s)', async (way) => {
+    const s = await newSpace();
+    await become('pod-b', 2n);
+    // Keep the simulated trash on the same mount as REPOS_DIR so fs.rename never hits EXDEV when TMPDIR is tmpfs.
+    const trashRoot = await fs.mkdtemp(path.join(path.dirname(REPOS_DIR), 'lw-trash-'));
+    const outside = path.join(trashRoot, s.slug);
+    try {
+      await fs.mkdir(s.abs('docs/sub'));
+      await writeFileAtomic(s.abs('docs/sub/a.md'), 'A');
+      let [from, to] = [s.abs('docs/sub'), way === 'inside the space' ? s.abs('docs/moved') : outside];
+      if (way === 'from the trash') {
+        await lw.renameRepoPath(from, to);
+        [from, to] = [to, from];
+      }
+      let recorded = 0;
+      const real = pool.poolQuery;
+      const spy = vi.spyOn(pool, 'poolQuery').mockImplementation(async (sql: string, params?: unknown[]) => {
+        const rows = await real(sql, params);
+        if (sql.includes('INSERT INTO page_inflight_writes')) recorded += rows.length;
+        return rows as never;
+      });
+      try {
+        await expect(
+          lw.renameRepoPath(from, to, {
+            assertLock: () => {
+              if (recorded > 0) throw new Error('lock lost');
+            },
+          }),
+        ).rejects.toThrow('lock lost');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(recorded).toBeGreaterThan(0);
+      expect(await fs.readFile(path.join(from, 'a.md'), 'utf8')).toBe('A');
+      await expect(fs.lstat(to)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await inflight(s.slug)).toEqual([]);
+    } finally {
+      await fs.rm(trashRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('never takes the bytes behind a link that leads out of the space for a file of the space', async () => {
+    const s = await newSpace();
+    const other = await newSpace();
+    await become('pod-b', 2n);
+    await fs.writeFile(other.abs('docs/secret.md'), 'SECRET');
+    await writeFileAtomic(s.abs('docs/ext.md'), 'E1');
+    for (const rel of ['docs/ext.md', 'docs/over.md', 'docs/moved.md', 'docs/stale.md']) {
+      await fs.rm(s.abs(rel), { force: true });
+      await fs.symlink(path.relative(s.abs('docs'), other.abs('docs/secret.md')), s.abs(rel));
+    }
+    const secretStored = () => query('SELECT 1 FROM page_file_generations WHERE space_slug = $1 AND file_sha256 = $2', [s.slug, sha('SECRET')]);
+
+    // A pushed link in place of a page: the page is gone, not replaced by the other space's text.
+    await lw.recordExternalFileGeneration(s.abs('docs/ext.md'));
+    expect((await gen(s.slug, 'docs/ext.md'))?.is_tombstone).toBe(true);
+
+    // A stale write of the same bytes does not make the link a late write to remove.
+    await stalledElsewhere(s.slug, 'docs/stale.md', 'SECRET', 'pod-a', 1n);
+    expect((await lw.repairIfStaleLateWrite(s.abs('docs/stale.md'))).repaired).toBe(false);
+    expect((await fs.lstat(s.abs('docs/stale.md'))).isSymbolicLink()).toBe(true);
+    await lw.reconcileInflightWritesOnAcquire(2n, s.slug);
+    expect(await gen(s.slug, 'docs/stale.md')).toBeUndefined();
+
+    // A write replaces the link and takes no baseline from behind it.
+    await writeFileAtomic(s.abs('docs/over.md'), 'O1');
+    expect(await fs.readFile(s.abs('docs/over.md'), 'utf8')).toBe('O1');
+
+    await expect(lw.copyRepoPath(s.abs('docs/moved.md'), s.abs('docs/copy.md'))).rejects.toMatchObject({ status: 400 });
+    await expect(lw.copyRepoPath(s.abs('docs/over.md'), s.abs('docs/moved.md'))).rejects.toMatchObject({ status: 400 });
+    await expect(lw.copyRepoPath(s.abs('docs'), s.abs('docs-copy'))).rejects.toMatchObject({ status: 400 });
+    await expect(fs.lstat(s.abs('docs-copy'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await fs.readFile(other.abs('docs/secret.md'), 'utf8')).toBe('SECRET');
+    expect(await secretStored()).toEqual([]);
   });
 
   it('recordExternalFileGeneration adopts a trash-restored file over a tombstone', async () => {
@@ -721,5 +810,223 @@ describe('recovery of multi-path operations', () => {
     await become('pod-c', 3n);
     await lw.reconcileInflightWritesOnAcquire(3n);
     expect(await lw.readRepoTextFile(abs('docs/x.artifact/index.html'))).toBe('original');
+  });
+});
+
+describe('active-active mode (010-AC2, 010-AC11)', () => {
+  function activeActiveConfig(): ClusterConfig {
+    return {
+      mode: 'active-active',
+      leaseTtlMs: 10_000,
+      renewIntervalMs: 3_000,
+      leaseMarginMs: 1_500,
+      handoverTimeoutMs: 25_000,
+      mountCheck: 'off',
+      codeVersion: '0.0.0-test',
+      secretFingerprint: 'fp-test',
+      internalPort: 4872,
+      internalBind: '127.0.0.1',
+      advertiseAddr: '127.0.0.1:4872',
+      mtls: null,
+      publicUrl: 'https://wiki.example.com',
+      trustProxyCidrs: ['127.0.0.1/32'],
+      internalAllowlist: [],
+      allowGitSsh: false,
+      trustOperatorProxyDns: false,
+      pdfMaxConcurrent: 2,
+    };
+  }
+
+  async function withActiveActive(fn: (leases: Map<string, HeldLease>) => Promise<void>): Promise<void> {
+    const prevConfig = cluster.clusterConfig();
+    const prevRuntime = cluster.clusterRuntime();
+    const leases = new Map<string, HeldLease>();
+    cluster.configureCluster(activeActiveConfig());
+    cluster.setClusterRuntime({
+      state: 'ready',
+      podId: 'pod-aa',
+      isServing: () => true,
+      getHeldLease: () => ({ podId: 'pod-aa', term: 1n, generation: 1 }),
+      getHeldPodLease: () => ({ podId: 'pod-aa', term: 1n, generation: 1 }),
+      getHeldSpaceLease: (space) => leases.get(space) ?? null,
+      isSpaceOwned: (space) => leases.has(space),
+      fencePod: (reason) => {
+        fences.push(reason);
+        leases.clear();
+      },
+    });
+    try {
+      await fn(leases);
+    } finally {
+      cluster.setClusterRuntime(prevRuntime);
+      cluster.configureCluster(prevConfig);
+    }
+  }
+
+  it('010-AC2: isClusterMode is true, LIVE_SQL validates space_owners + cluster_pods, permits draining=true, and fences when fenced/expired', async () => {
+    await withActiveActive(async (leases) => {
+      expect(cluster.isClusterMode()).toBe(true);
+      const s = await newSpace();
+      const spaceLease: HeldLease = { podId: 'pod-aa', term: 7n, generation: 7 };
+      leases.set(s.slug, spaceLease);
+
+      await poolQuery(
+        `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until, draining, fenced_at, cluster_mode)
+         VALUES ('pod-aa', '0.0.0-test', 84, '085_cluster_active_active.sql', now() + interval '1 hour', true, NULL, 'active-active')
+         ON CONFLICT (id) DO UPDATE SET lease_until = now() + interval '1 hour', draining = true, fenced_at = NULL`,
+      );
+      await poolQuery(
+        `INSERT INTO space_owners (space_slug, pod_id, term, claimed_at)
+         VALUES ($1, 'pod-aa', 7, now())
+         ON CONFLICT (space_slug) DO UPDATE SET pod_id = 'pod-aa', term = 7, claimed_at = now()`,
+        [s.slug],
+      );
+
+      // draining = true MUST still permit lateWrite commits during graceful handover.
+      await runWithSpaceContext({ kind: 'space', space: s.slug, term: 7n, generation: 7 }, async () => {
+        await writeFileAtomic(s.abs('docs/drain.md'), 'written-while-draining');
+      });
+      expect((await gen(s.slug, 'docs/drain.md'))?.file_sha256).toBe(sha('written-while-draining'));
+      expect(fences).toEqual([]);
+
+      // Marking pod fenced in PG causes LIVE_SQL to fail closed and fence the pod.
+      await poolQuery(`UPDATE cluster_pods SET fenced_at = now() WHERE id = 'pod-aa'`);
+      await expect(
+        runWithSpaceContext({ kind: 'space', space: s.slug, term: 7n, generation: 7 }, () =>
+          writeFileAtomic(s.abs('docs/drain.md'), 'after-fence'),
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(fences.length).toBeGreaterThan(0);
+    });
+  });
+
+  it('010-AC2: lateWrite bypasses txClientAls and commits independently of rolled-back spaceTx', async () => {
+    await withActiveActive(async (leases) => {
+      const s = await newSpace();
+      const spaceLease: HeldLease = { podId: 'pod-aa', term: 8n, generation: 8 };
+      leases.set(s.slug, spaceLease);
+
+      await poolQuery(
+        `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until, draining, fenced_at, cluster_mode)
+         VALUES ('pod-aa', '0.0.0-test', 84, '085_cluster_active_active.sql', now() + interval '1 hour', false, NULL, 'active-active')
+         ON CONFLICT (id) DO UPDATE SET lease_until = now() + interval '1 hour', draining = false, fenced_at = NULL`,
+      );
+      await poolQuery(
+        `INSERT INTO space_owners (space_slug, pod_id, term, claimed_at)
+         VALUES ($1, 'pod-aa', 8, now())
+         ON CONFLICT (space_slug) DO UPDATE SET pod_id = 'pod-aa', term = 8, claimed_at = now()`,
+        [s.slug],
+      );
+
+      // Even if lateWrite primitives are invoked while a spaceTx is open and subsequently rolls back,
+      // lateWrite uses poolQuery/poolQueryOne and never mixes into txClientAls.
+      await expect(
+        runWithSpaceContext({ kind: 'space', space: s.slug, term: 8n, generation: 8 }, () =>
+          spaceTx(s.slug, async () => {
+            await writeFileAtomic(s.abs('docs/isolated.md'), 'persists-outside-tx');
+            throw new Error('rollback spaceTx');
+          }),
+        ),
+      ).rejects.toThrow('rollback spaceTx');
+
+      expect((await gen(s.slug, 'docs/isolated.md'))?.file_sha256).toBe(sha('persists-outside-tx'));
+      expect(await inflight(s.slug)).toEqual([]);
+    });
+  });
+
+  it('010-AC2: reconcileInflightWritesOnAcquire(term, space) scopes reconciliation to that space only', async () => {
+    await withActiveActive(async (leases) => {
+      const s1 = await newSpace();
+      const s2 = await newSpace();
+      leases.set(s1.slug, { podId: 'pod-aa', term: 3n, generation: 3 });
+      leases.set(s2.slug, { podId: 'pod-aa', term: 3n, generation: 3 });
+
+      await poolQuery(
+        `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until, draining, fenced_at, cluster_mode)
+         VALUES ('pod-aa', '0.0.0-test', 84, '085_cluster_active_active.sql', now() + interval '1 hour', false, NULL, 'active-active')
+         ON CONFLICT (id) DO UPDATE SET lease_until = now() + interval '1 hour', draining = false, fenced_at = NULL`,
+      );
+      for (const slug of [s1.slug, s2.slug]) {
+        await poolQuery(
+          `INSERT INTO space_owners (space_slug, pod_id, term, claimed_at)
+           VALUES ($1, 'pod-aa', 3, now())
+           ON CONFLICT (space_slug) DO UPDATE SET pod_id = 'pod-aa', term = 3, claimed_at = now()`,
+          [slug],
+        );
+      }
+
+      const st1 = await stalledElsewhere(s1.slug, 'docs/a.md', 'from-term-1', 'pod-old', 1n);
+      const st2 = await stalledElsewhere(s2.slug, 'docs/b.md', 'from-term-1', 'pod-old', 1n);
+      await st1.land();
+      await st2.land();
+
+      const res = await lw.reconcileInflightWritesOnAcquire(3n, s1.slug);
+      expect(res.adopted).toBe(1);
+      expect(await inflight(s1.slug)).toEqual([]);
+      // Space 2's inflight row remains untouched until Space 2 is reconciled.
+      expect(await inflight(s2.slug)).toHaveLength(1);
+    });
+  });
+
+  it('Case #12: stalled write in a drained/released space rejects with SpaceOwnershipLostError without fencing the pod; other spaces stay writable', async () => {
+    const prevStall = process.env.FOLIO_CLUSTER_TEST_STALL_WRITE;
+    const prevAllow = process.env.FOLIO_CLUSTER_ALLOW_TEST_FAILPOINTS;
+    process.env.FOLIO_CLUSTER_ALLOW_TEST_FAILPOINTS = '1';
+    process.env.FOLIO_CLUSTER_TEST_STALL_WRITE = 'stall-space-a=250';
+    try {
+      await withActiveActive(async (leases) => {
+        const spaceA = await newSpace();
+        const spaceB = await newSpace();
+        leases.set(spaceA.slug, { podId: 'pod-aa', term: 10n, generation: 10 });
+        leases.set(spaceB.slug, { podId: 'pod-aa', term: 10n, generation: 10 });
+
+        await poolQuery(
+          `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until, draining, fenced_at, cluster_mode)
+           VALUES ('pod-aa', '0.0.0-test', 84, '085_cluster_active_active.sql', now() + interval '1 hour', false, NULL, 'active-active')
+           ON CONFLICT (id) DO UPDATE SET lease_until = now() + interval '1 hour', draining = false, fenced_at = NULL`,
+        );
+        for (const s of [spaceA.slug, spaceB.slug]) {
+          await poolQuery(
+            `INSERT INTO space_owners (space_slug, pod_id, term, claimed_at)
+             VALUES ($1, 'pod-aa', 10, now())
+             ON CONFLICT (space_slug) DO UPDATE SET pod_id = 'pod-aa', term = 10, claimed_at = now()`,
+            [s],
+          );
+        }
+
+        // Start a write in Space A that stalls between insertInflight and disk/commitGenerations.
+        const writeA = runWithSpaceContext({ kind: 'space', space: spaceA.slug, term: 10n, generation: 10 }, () =>
+          writeFileAtomic(spaceA.abs('docs/stalled.md'), 'payload stall-space-a'),
+        );
+        writeA.catch(() => undefined);
+
+        // Wait until the inflight row is inserted, then drain/release ONLY Space A in PG while the pod stays healthy.
+        const deadline = Date.now() + 2_000;
+        while ((await inflight(spaceA.slug)).length === 0 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect((await inflight(spaceA.slug)).length).toBeGreaterThan(0);
+
+        leases.delete(spaceA.slug);
+        await poolQuery(`UPDATE space_owners SET pod_id = NULL, released_at = now() WHERE space_slug = $1`, [spaceA.slug]);
+
+        // Space A's stalled write rejects with SpaceOwnershipLostError (503) and does NOT fence the pod.
+        await expect(writeA).rejects.toBeInstanceOf(SpaceOwnershipLostError);
+        expect(fences).toEqual([]);
+
+        // Space B remains owned and writable on the same healthy pod.
+        expect(leases.has(spaceB.slug)).toBe(true);
+        await runWithSpaceContext({ kind: 'space', space: spaceB.slug, term: 10n, generation: 10 }, () =>
+          writeFileAtomic(spaceB.abs('docs/healthy.md'), 'space-b-stays-writable'),
+        );
+        expect((await gen(spaceB.slug, 'docs/healthy.md'))?.file_sha256).toBe(sha('space-b-stays-writable'));
+        expect(fences).toEqual([]);
+      });
+    } finally {
+      if (prevStall === undefined) delete process.env.FOLIO_CLUSTER_TEST_STALL_WRITE;
+      else process.env.FOLIO_CLUSTER_TEST_STALL_WRITE = prevStall;
+      if (prevAllow === undefined) delete process.env.FOLIO_CLUSTER_ALLOW_TEST_FAILPOINTS;
+      else process.env.FOLIO_CLUSTER_ALLOW_TEST_FAILPOINTS = prevAllow;
+    }
   });
 });

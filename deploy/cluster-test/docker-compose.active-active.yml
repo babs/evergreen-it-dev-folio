@@ -1,0 +1,39 @@
+# Active/Active failure harness overlay (issue #39, stage 3, 010-AC10): layered on top of
+# docker-compose.yml by `node deploy/cluster-test/run.mjs --mode active-active`.
+# Not a production manifest.
+
+x-active-active-env: &aa-env
+  FOLIO_CLUSTER_MODE: active-active
+  PUBLIC_URL: http://folio.example.com
+  TRUST_PROXY: 127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+  FOLIO_CLUSTER_INTERNAL_PORT: "4871"
+  FOLIO_CLUSTER_MTLS_CA: /run/folio-mtls/ca.pem
+
+services:
+  folio-a:
+    environment:
+      <<: *aa-env
+      FOLIO_CLUSTER_ADVERTISE_ADDR: folio-a:4871
+      FOLIO_CLUSTER_MTLS_CERT: /run/folio-mtls/folio-a.pem
+      FOLIO_CLUSTER_MTLS_KEY: /run/folio-mtls/folio-a.key
+    volumes:
+      - ${FOLIO_CLUSTER_MTLS_DIR}:/run/folio-mtls:ro
+
+  folio-b:
+    environment:
+      <<: *aa-env
+      FOLIO_CLUSTER_ADVERTISE_ADDR: folio-b:4871
+      FOLIO_CLUSTER_MTLS_CERT: /run/folio-mtls/folio-b.pem
+      FOLIO_CLUSTER_MTLS_KEY: /run/folio-mtls/folio-b.key
+    volumes:
+      - ${FOLIO_CLUSTER_MTLS_DIR}:/run/folio-mtls:ro
+
+  folio-canary:
+    environment:
+      <<: *aa-env
+      FOLIO_CLUSTER_VERSION: "99.0.0"
+      FOLIO_CLUSTER_ADVERTISE_ADDR: folio-canary:4871
+      FOLIO_CLUSTER_MTLS_CERT: /run/folio-mtls/folio-canary.pem
+      FOLIO_CLUSTER_MTLS_KEY: /run/folio-mtls/folio-canary.key
+    volumes:
+      - ${FOLIO_CLUSTER_MTLS_DIR}:/run/folio-mtls:ro

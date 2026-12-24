@@ -18,6 +18,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { putAppearanceBodySchema, SITE_ASSET_MAX_BYTES } from '../shared/contracts.js';
 import { recordAudit } from './audit.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { assertNotDemoAccount } from './demo.js';
 import { badRequest } from './errors.js';
 import type { GitIdentity } from './git.js';
@@ -41,12 +42,13 @@ async function guard(request: FastifyRequest, write: boolean): Promise<string> {
 const RAW_ASSET_TYPES = /^(?:image\/|font\/|application\/(?:x-)?font|application\/octet-stream)/i;
 
 export function registerSpaceAppearanceRoutes(app: FastifyInstance): void {
-  app.get('/api/spaces/:space/appearance', async (request) => {
+  const appearanceRoute = clusterRoute({ kind: 'param', name: 'space' }, 'member', true);
+  app.get('/api/spaces/:space/appearance', appearanceRoute, async (request) => {
     const space = await guard(request, false);
     return readAppearance(space);
   });
 
-  app.put('/api/spaces/:space/appearance', async (request, reply) => {
+  app.put('/api/spaces/:space/appearance', appearanceRoute, async (request, reply) => {
     const space = await guard(request, true);
     const body = parseBody(putAppearanceBodySchema, request.body);
     try {
@@ -63,7 +65,7 @@ export function registerSpaceAppearanceRoutes(app: FastifyInstance): void {
   void app.register(async (scope) => {
     scope.addContentTypeParser(RAW_ASSET_TYPES, { parseAs: 'buffer', bodyLimit: SITE_ASSET_MAX_BYTES + 1 }, (_request, body, done) => done(null, body));
 
-    scope.post('/api/spaces/:space/appearance/assets', async (request, reply) => {
+    scope.post('/api/spaces/:space/appearance/assets', appearanceRoute, async (request, reply) => {
       const space = await guard(request, true);
       const query = request.query as Record<string, unknown>;
       let name = queryString(query, 'name').trim();
@@ -88,7 +90,7 @@ export function registerSpaceAppearanceRoutes(app: FastifyInstance): void {
     });
   });
 
-  app.delete('/api/spaces/:space/appearance/assets/:name', async (request, reply) => {
+  app.delete('/api/spaces/:space/appearance/assets/:name', appearanceRoute, async (request, reply) => {
     const space = await guard(request, true);
     const { name } = request.params as { name: string };
     await deleteAsset(space, actorOf(request), name);

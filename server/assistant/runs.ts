@@ -55,6 +55,7 @@ import { createApprovalStore, type ApprovalStore, type DecideResult } from './ru
 import { createRunTiming, type RunTiming, type RunTimingSnapshot } from './runTiming.js';
 import { reconcileFinalText, withParagraphGap } from './runText.js';
 import * as cluster from '../cluster/index.js';
+import { runWithSingleRunnerLock } from '../cluster/singleRunner.js';
 import { trackAccountWork } from '../accountWork.js';
 import { confinementOf } from './runtime/confinement.js';
 
@@ -117,7 +118,7 @@ function isFenced(run: RunState): boolean {
 
 /** The pod that owns new runs: its id in cluster mode, null otherwise. */
 function currentPodId(): string | null {
-  return cluster.isClusterMode() ? (cluster.getHeldLease()?.podId ?? cluster.clusterRuntime()?.podId ?? null) : null;
+  return cluster.isClusterMode() ? (cluster.getHeldPodLease()?.podId ?? cluster.clusterRuntime()?.podId ?? null) : null;
 }
 
 /** Live runs — kept 15 min after a terminal state (for late subscribers/replay), then only `ai_runs` in the DB has the history. */
@@ -277,7 +278,9 @@ function ensureMaintenanceTimer(): void {
   if (maintenanceTimer || maintenanceStopped) return;
   maintenanceTimer = setInterval(() => {
     void flushPendingFinals();
-    void sweepStaleRuns();
+    void runWithSingleRunnerLock('assistant-maintenance', () => sweepStaleRuns()).catch((err) => {
+      console.warn('assistant runs: maintenance lock failed:', err instanceof Error ? err.message : err);
+    });
   }, HEARTBEAT_INTERVAL_MS);
   maintenanceTimer.unref?.();
 }
@@ -321,7 +324,7 @@ async function flushPendingFinals(): Promise<void> {
 
 /** Marks `running` rows with a stale heartbeat as errors, except runs this process is really running. Covers a crashed process, whoever it was. */
 async function sweepStaleRuns(): Promise<number> {
-  if (cluster.isClusterMode() && !cluster.getHeldLease()) return 0;
+  if (cluster.isClusterMode() && !cluster.getHeldPodLease()) return 0;
   try {
     const live = [...runsById.values()].filter((r) => r.status === 'running').map((r) => r.id);
     const podId = currentPodId();
@@ -503,7 +506,7 @@ const RUN_IN_PROGRESS_MESSAGE = 'This assistant conversation is already processi
  * or this process already knows the run is over (its final write is still pending). True when the start may be tried again.
  */
 async function releaseStaleRun(conversationId: string): Promise<boolean> {
-  if (cluster.isClusterMode() && !cluster.getHeldLease()) return false;
+  if (cluster.isClusterMode() && !cluster.getHeldPodLease()) return false;
   const podId = currentPodId();
   const row = await queryOne<{ id: string }>(`SELECT id FROM ai_runs WHERE conversation_id = $1 AND status = 'running'`, [conversationId]);
   if (!row) return true; // it finished between the violation and now: just try again
@@ -538,11 +541,11 @@ function isActiveRunViolation(err: unknown): boolean {
 
 export async function startRun(input: StartRunInput): Promise<{ runId: string; conversationId: string }> {
   const startFenceGen = runsFenceGeneration;
-  const startLease = cluster.isClusterMode() ? cluster.getHeldLease() : null;
+  const startLease = cluster.isClusterMode() ? cluster.getHeldPodLease() : null;
   if (cluster.isClusterMode() && !startLease) throw pageSaving();
   const checkStartNotFenced = () => {
     if (!cluster.acceptsTraffic() || startFenceGen !== runsFenceGeneration) throw pageSaving();
-    if (cluster.isClusterMode() && cluster.getHeldLease()?.generation !== startLease?.generation) throw pageSaving();
+    if (cluster.isClusterMode() && cluster.getHeldPodLease()?.generation !== startLease?.generation) throw pageSaving();
   };
   await authorizeAssistantNavigation(input.user, input);
   checkStartNotFenced();

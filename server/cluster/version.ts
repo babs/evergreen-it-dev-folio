@@ -124,3 +124,25 @@ export async function readLivePods(client: Queryable, selfId: string | null): Pr
 export function isSuperseded(me: ClusterVersion, floor: AppliedFloor, livePods: readonly LivePodRow[]): boolean {
   return compareSchemaFloor(me, floor) < 0 || livePods.some((p) => compareClusterVersion(podVersion(p), me) > 0);
 }
+
+/**
+ * True while a live older pod still serves (`outdated = false`) or holds any row in `space_owners`: no newer build may
+ * migrate the schema under it. False on a schema older than migration 085, which has no active-active pods.
+ */
+export async function olderPodsBlockMigrations(client: Queryable, me: ClusterVersion, selfId: string | null): Promise<boolean> {
+  try {
+    const { rows } = await client.query<LivePodRow>(
+      `SELECT p.id, p.code_version, p.migration_count, p.max_migration
+         FROM cluster_pods p
+        WHERE p.id IS DISTINCT FROM $1
+          AND p.lease_until > now()
+          AND p.fenced_at IS NULL
+          AND (NOT p.outdated OR EXISTS (SELECT 1 FROM space_owners o WHERE o.pod_id = p.id))`,
+      [selfId],
+    );
+    return rows.some((p) => compareClusterVersion(podVersion(p), me) < 0);
+  } catch (err) {
+    if (isUndefinedTable(err) || (err as { code?: string } | null)?.code === '42703') return false;
+    throw err;
+  }
+}

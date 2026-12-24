@@ -8,7 +8,10 @@ import * as path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import * as fastifyStaticModule from '@fastify/static';
 import { afterAll, describe, expect, it } from 'vitest';
-import { SANDBOX_CSP, classifyForServing, headersFor, serveHeaders, serveHeadersForPath, svgRootStatus } from './safeServe.js';
+import { SANDBOX_CSP, classifyForServing, headersFor, serveHeaders, serveHeadersForHandle, serveHeadersForPath, svgRootStatus } from './safeServe.js';
+import * as spaceFs from './cluster/spaceFs.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import { vi } from 'vitest';
 
 const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>';
 const buf = (s: string) => Buffer.from(s, 'utf8');
@@ -152,6 +155,42 @@ describe('serveHeadersForPath', () => {
     // Nothing to describe: the caller's own 404 handling answers.
     expect(await serveHeadersForPath(path.join(dir, 'missing.png'), 'missing.png')).toBeNull();
     expect(await serveHeadersForPath(dir, 'dir')).toBeNull();
+  });
+
+  it('010-AC2: serveHeadersForHandle reads sniff bytes from an already-open FileHandle including empty files', async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'folio-safeserve-fh-'));
+    const empty = path.join(dir, 'empty.txt');
+    await fs.writeFile(empty, '');
+    const fhEmpty = await fs.open(empty, 'r');
+    try {
+      const stat = await fhEmpty.stat();
+      const headers = await serveHeadersForHandle(fhEmpty, stat, 'empty.txt');
+      expect(headers?.['Content-Type']).toBe('text/plain; charset=utf-8');
+      expect(headers?.['Content-Disposition']).toMatch(/^attachment;/);
+    } finally {
+      await fhEmpty.close();
+    }
+
+    const png = path.join(dir, 'pixel.png');
+    await fs.writeFile(png, Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'));
+    const fhPng = await fs.open(png, 'r');
+    try {
+      const stat = await fhPng.stat();
+      const headers = await serveHeadersForHandle(fhPng, stat, 'pixel.png');
+      expect(headers?.['Content-Type']).toBe('image/png');
+      expect(headers?.['Content-Security-Policy']).toBeUndefined();
+    } finally {
+      await fhPng.close();
+    }
+  });
+
+  it('010-AC2: serveHeadersForPath propagates non-ENOENT errors (ownership/PG) instead of returning null', async () => {
+    const spy = vi.spyOn(spaceFs, 'openRead').mockRejectedValueOnce(new SpaceOwnershipLostError('docs'));
+    try {
+      await expect(serveHeadersForPath('/nonexistent/docs/a.png', 'a.png')).rejects.toBeInstanceOf(SpaceOwnershipLostError);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

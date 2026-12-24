@@ -13,6 +13,8 @@ import * as storage from '../storage.js';
 import type { PageIndexEntry } from '../storage.js';
 import { forbidden, notFound } from '../errors.js';
 import { checkLoginRateLimitRedis, isRedisReady, type RateLimitResult } from '../db/redis.js';
+import { isClusterMode } from '../cluster/index.js';
+import { __resetRateLimitBucketForTests, checkClusterRateLimit } from '../rateLimit.js';
 import * as pageAccess from '../pageAccess.js';
 import * as roles from '../access/roles.js';
 import { roleAtLeast } from '../access/roles.js';
@@ -207,11 +209,11 @@ export async function readablePageIds(user: User, space: string, knownRole?: Spa
  * non-admin editor planting a page there via create/move/copy would be a
  * prompt-injection / privilege-escalation path, not just a visibility leak.
  * Every route that lets a caller CHOOSE a destination directory calls this
- * before writing — `targetDirPath` is the NORMALIZED parent/destination dir
- * (storage.normalizeDirParam), not a full page path.
+ * before writing — `targetDirPath` is normalized via storage.normalizeDirParam
+ * here so whitespace-padded segments like ` .agent` cannot slip past.
  */
 export async function requireAgentWriteAllowed(user: User, space: string, targetDirPath: string): Promise<void> {
-  if (isAgentPath(targetDirPath) && !(await canAdministerSpace(user, space))) {
+  if (isAgentPath(storage.normalizeDirParam(targetDirPath)) && !(await canAdministerSpace(user, space))) {
     throw forbidden('.agent is admin-only');
   }
 }
@@ -512,8 +514,12 @@ export async function checkLoginRateLimit(ip: string): Promise<RateLimitResult> 
     try {
       return await checkLoginRateLimitRedis(ip);
     } catch {
-      // transient Redis error mid-request: fall through to the in-memory limiter below
+      // Transient Redis error mid-request: fall through to PG (cluster mode) or memory (off mode).
     }
+  }
+  if (isClusterMode()) {
+    const result = await checkClusterRateLimit('login', ip, LOGIN_RATE_LIMIT_MAX_ATTEMPTS, LOGIN_RATE_LIMIT_WINDOW_MS);
+    return result.limited ? { limited: true, retryAfterSeconds: result.retryAfterSeconds } : { limited: false };
   }
   return checkLoginRateLimitMemory(ip);
 }
@@ -521,4 +527,5 @@ export async function checkLoginRateLimit(ip: string): Promise<RateLimitResult> 
 /** Test-only escape hatch: the in-memory limiter (Redis fallback path) is a module-level singleton. */
 export function __resetLoginRateLimitForTests(): void {
   loginAttemptsByIp.clear();
+  __resetRateLimitBucketForTests('login');
 }

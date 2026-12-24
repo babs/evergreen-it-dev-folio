@@ -9,7 +9,7 @@
  * trashed restricted page.
  *
  * What changed while the item sat in the trash decides what the restore does;
- * it never makes a page more open than it was:
+ * it never makes a page more open than it was, with the one exception named last:
  *  - a grant to somebody who is not an active member of the space any more is
  *    dropped (a grant cannot outlive the membership; they are not given it back
  *    if they return);
@@ -17,7 +17,16 @@
  *    stays hidden from everyone but the grantees, exactly like a live page
  *    whose owner was removed, and is theirs again if they come back;
  *  - only when the owner's ACCOUNT is gone (the rule cannot point at nobody)
- *    does the person who restores become the owner — the page stays restricted.
+ *    does the person who restores become the owner — the page stays restricted;
+ *  - a page that no longer lands under the restricted pages it was below gets
+ *    their rules and its own as one (intersectAccessRules), in two steps: the
+ *    deletion merged the rules above into the one the page inherited, and the
+ *    restore merges that one with the page's own. Its owner stays the owner when
+ *    both let them edit by name, else another person both let edit becomes it.
+ *    When there is nobody, the owner of the rule it inherited does (that of the
+ *    restricted page above, or with several of them the owner of their merged
+ *    rule), even if the page's own rule let them only read it or kept them out:
+ *    `owner_id` is NOT NULL.
  * An item without a record (deleted before rules were kept, or nothing in it
  * was restricted) restores as it always did: no rule is invented.
  */
@@ -170,7 +179,9 @@ export async function resolveRestoredAccess(
  * restored path), they restrict it as before and the entry is dropped.
  * Otherwise it becomes part of the page's own rule — alone, or intersected with
  * the page's own recorded rule — so the page never comes back more open than it
- * was.
+ * was, except to the owner of the rule it inherited (the restricted page above, or
+ * with several of them the owner of their merged rule) when nobody may edit by name
+ * under both that rule and its own (intersectAccessRules).
  */
 async function withInheritance(entries: TrashAccessEntry[], space: string, mapPath: (oldRelPath: string) => string | undefined, run: Query): Promise<TrashAccessEntry[]> {
   const inherited = entries.filter((entry) => entry.inheritedFrom?.length);
@@ -199,7 +210,7 @@ async function withInheritance(entries: TrashAccessEntry[], space: string, mapPa
       own.push({ pageId: entry.pageId, relPath: entry.relPath, ownerId: entry.ownerId, grants: entry.grants, ...(entry.groupGrants ? { groupGrants: entry.groupGrants } : {}) });
     } else {
       const base = own[index];
-      // The page's own rule first: its owner stays the owner when every level lets them in.
+      // The page's own rule last: its owner stays the owner when both let them edit, see intersectAccessRules.
       own[index] = { pageId: base.pageId, relPath: base.relPath, ...intersectAccessRules([entry, base]) };
     }
   }

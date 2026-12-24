@@ -6,7 +6,10 @@
  * to are checked at connect time, and the socket can only open to a checked one.
  *
  *  - Public addresses are allowed. Private and loopback ones only for the hosts the operator lists in
- *    FOLIO_CONFLUENCE_PRIVATE_HOSTS (an on-premises Confluence); link-local and cloud metadata addresses never.
+ *    FOLIO_CONFLUENCE_PRIVATE_HOSTS (an on-premises Confluence), in every mode; link-local and cloud metadata
+ *    addresses never, nor, in cluster mode, the cluster internal port on an address that is not public.
+ *  - Through an operator proxy (NODE_USE_ENV_PROXY=1), the proxy resolves the listed names in `off` mode, and in cluster
+ *    modes with FOLIO_CLUSTER_TRUST_OPERATOR_PROXY_DNS=1; one this server cannot resolve is then checked by the proxy only.
  *  - Redirects are followed by hand, each hop with the same check.
  *  - The credential goes to the origin the person named and nowhere else. Confluence Cloud redirects attachment
  *    downloads to a media host with a signed URL: that hop works, without the credential.
@@ -32,7 +35,7 @@ function mayBePrivate(url: URL): boolean {
 }
 
 const publicOnly = createGuardedFetch('user', { returnRedirects: true });
-const privateAllowed = createGuardedFetch('instance', { returnRedirects: true });
+const privateAllowed = createGuardedFetch('instance', { returnRedirects: true, allowPrivate: true });
 
 function parseTarget(raw: string, base?: URL): URL {
   let url: URL;
@@ -44,6 +47,13 @@ function parseTarget(raw: string, base?: URL): URL {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new ConfluenceAddressError('Confluence address must start with http:// or https://');
   if (url.username || url.password) throw new ConfluenceAddressError('Confluence address must not contain a user name or password');
   return url;
+}
+
+function refusal(host: string, err: EndpointGuardError): string {
+  if (err.code === 'metadata') return `"${host}" is a link-local or cloud metadata address and cannot be used`;
+  if (err.code === 'internal_port') return `"${host}" leads to the cluster internal port and cannot be used`;
+  if (err.code !== 'private_address') return `"${host}": ${err.message}`;
+  return `"${host}" is on a private or local address; the server operator can allow it with FOLIO_CONFLUENCE_PRIVATE_HOSTS`;
 }
 
 export interface ConfluenceRequest {
@@ -76,11 +86,7 @@ export async function confluenceFetch(target: string, req: ConfluenceRequest): P
       });
     } catch (err) {
       if (!(err instanceof EndpointGuardError)) throw err;
-      throw new ConfluenceAddressError(
-        guarded === privateAllowed
-          ? `"${url.hostname}" is a link-local or cloud metadata address and cannot be used`
-          : `"${url.hostname}" is on a private or local address; the server operator can allow it with FOLIO_CONFLUENCE_PRIVATE_HOSTS`,
-      );
+      throw new ConfluenceAddressError(refusal(url.hostname, err));
     }
     const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
     if (!location || req.redirect === 'manual') return res;

@@ -1,4 +1,4 @@
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import { badRequest } from './errors.js';
 import { REPOS_DIR } from './reposDir.js';
@@ -39,10 +39,4 @@ export async function isInsideOwnRepo(abs: string): Promise<boolean> {
     () => true,
     () => false,
   );
-}
-
-/** `mkdir -p` of a folder in a space (assertInsideOwnRepo first). */
-export async function mkdirInRepo(dirAbs: string): Promise<void> {
-  await assertInsideOwnRepo(dirAbs);
-  await mkdir(dirAbs, { recursive: true });
 }

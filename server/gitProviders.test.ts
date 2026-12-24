@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { configureCluster } from './cluster/index.js';
+import type { ClusterConfig } from './cluster/config.js';
 import * as gitProviders from './gitProviders.js';
 
 /** Spins a tiny real HTTP server standing in for a GitLab/GitHub API, and records exactly what it received (path + headers) so tests can assert the request shape, not just the parsed response. */
@@ -277,5 +279,55 @@ describe('gitProviders.ts: pagination and provider errors', () => {
     const localized = err.toLocalizedHttpError('uk');
     expect(localized.code).toBe('git_provider_token_invalid');
     expect(localized.message).toBe(err.localize('uk'));
+  });
+
+  it('enforces SSRF guard in cluster mode (blocks private/internal-port, honors allowlist) and blocks metadata in all modes (010-AC3)', async () => {
+    const { host, server } = await startMockProvider((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify([glRepo(1)]));
+    });
+    openServer = server;
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      // Metadata blocked even in off mode.
+      expect((await listError('169.254.169.254', 'gitlab', 't')).code).toBe('git_provider_unreachable');
+
+      const baseCfg: ClusterConfig = {
+        mode: 'active-active',
+        leaseTtlMs: 10_000,
+        renewIntervalMs: 3_000,
+        leaseMarginMs: 1_500,
+        handoverTimeoutMs: 25_000,
+        mountCheck: 'off',
+        codeVersion: '0.0.0-test',
+        secretFingerprint: 'd'.repeat(64),
+        internalPort: 4872,
+        internalBind: '0.0.0.0',
+        advertiseAddr: '10.0.0.1:4872',
+        mtls: null,
+        publicUrl: 'https://folio.example.com',
+        trustProxyCidrs: ['10.0.0.0/8'],
+        internalAllowlist: [],
+        allowGitSsh: false,
+        trustOperatorProxyDns: false,
+        pdfMaxConcurrent: 2,
+      };
+
+      // Cluster mode without allowlist blocks loopback.
+      configureCluster(baseCfg);
+      expect((await listError(host, 'gitlab', 't')).code).toBe('git_provider_unreachable');
+
+      // Cluster mode with allowlist allows loopback on non-internal port.
+      configureCluster({ ...baseCfg, internalAllowlist: ['127.0.0.1'] });
+      const ok = await gitProviders.listRepos(host, 'gitlab', 't');
+      expect(ok.repos).toHaveLength(1);
+
+      // Cluster internal port remains blocked even when 127.0.0.1 is allowlisted.
+      configureCluster({ ...baseCfg, internalPort: port, internalAllowlist: ['127.0.0.1'] });
+      expect((await listError(host, 'gitlab', 't')).code).toBe('git_provider_unreachable');
+    } finally {
+      configureCluster(null);
+    }
   });
 });

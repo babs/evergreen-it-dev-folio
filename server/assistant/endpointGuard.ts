@@ -1,65 +1,82 @@
 /**
  * Where an OpenAI-compatible provider may point (SSRF guard).
  *
- *  - Cloud metadata and link-local addresses (169.254.0.0/16, 100.100.100.200, fe80::/10, fd00:ec2::254,
- *    metadata.google.internal and IPv4-mapped forms) are refused for everyone.
- *  - An instance admin (scope `instance`) and the operator's environment variables may use any http/https URL,
- *    localhost and the LAN included: they already control the server.
- *  - A space admin (`space`) and a member (`user`) may use only public https URLs.
- *
- * The URL is checked when it is saved AND before every request (DNS is resolved and every address checked).
- * The requests go through guardedFetch.ts, which runs the same per-address policy at connect time (DNS rebinding
- * cannot swap the address after the check) and refuses redirects.
+ * Delegates core IP, metadata, CIDR allowlist, and cluster internal-port enforcement to
+ * `server/net/ssrfGuard.ts`:
+ *  - Cloud metadata and link-local addresses are refused for everyone in every mode.
+ *  - In cluster mode, the cluster internal port is unconditionally refused on non-public
+ *    addresses even for `instance` and `environment` scopes and even when allowlisted, and
+ *    private/loopback targets require `FOLIO_CLUSTER_INTERNAL_ALLOWLIST`.
+ *  - In single-instance (`off`) mode, `instance` and `environment` scopes may reach localhost
+ *    and the LAN.
+ *  - `space` and `user` scopes may use only public https URLs in every mode.
  */
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { isPublicAddress } from '../oauth/cimd.js';
+import { isClusterMode } from '../cluster/index.js';
+import {
+  assertAllowedIp,
+  isMetadataAddress,
+  isMetadataHostname,
+  isPublicAddress,
+  SsrfGuardError,
+  validateUrlSyntax,
+  type SsrfErrorCode,
+  type SsrfPolicyOptions,
+} from '../net/ssrfGuard.js';
+
+export { isMetadataAddress };
 
 export type EndpointScope = 'user' | 'space' | 'instance' | 'environment';
 
 /** The message is safe to show to the person who typed the URL. */
-export class EndpointGuardError extends Error {
-  constructor(message: string) {
-    super(message);
+export class EndpointGuardError extends SsrfGuardError {
+  constructor(message: string, code: SsrfErrorCode = 'invalid_url') {
+    super(code, message);
     this.name = 'EndpointGuardError';
   }
 }
 
 export type HostResolver = (host: string) => Promise<string[]>;
 
-const BLOCKED_NAMES = new Set(['metadata.google.internal', 'metadata', 'instance-data', 'instance-data.ec2.internal']);
-
-function metadataV4(ip: string): boolean {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n))) return false;
-  return (parts[0] === 169 && parts[1] === 254) || ip === '100.100.100.200';
-}
-
-/** Cloud metadata and link-local addresses: refused whatever the scope. */
-export function isMetadataAddress(raw: string): boolean {
-  const ip = raw.toLowerCase().replace(/^\[|\]$/g, '');
-  const kind = isIP(ip);
-  if (kind === 4) return metadataV4(ip);
-  if (kind !== 6) return false;
-  if (ip === 'fd00:ec2::254' || ip === 'fd00:ec2:0:0:0:0:0:254') return true;
-  if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
-  const dotted = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (dotted) return metadataV4(dotted[1]!);
-  const hex = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (hex) {
-    const hi = parseInt(hex[1]!, 16);
-    const lo = parseInt(hex[2]!, 16);
-    return metadataV4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
-  }
-  return false;
-}
-
 function privateScope(scope: EndpointScope): boolean {
   return scope === 'user' || scope === 'space';
 }
 
-const metadataRefusal = (): EndpointGuardError => new EndpointGuardError('This address is a cloud metadata or link-local address and cannot be used');
-const privateRefusal = (): EndpointGuardError => new EndpointGuardError('Only public https addresses can be used here; an instance admin can connect a private or local server');
+const metadataRefusal = (): EndpointGuardError =>
+  new EndpointGuardError('This address is a cloud metadata or link-local address and cannot be used', 'metadata');
+const privateRefusal = (): EndpointGuardError =>
+  new EndpointGuardError('Only public https addresses can be used here; an instance admin can connect a private or local server', 'private_address');
+
+/** Policy options passed to `server/net/ssrfGuard.ts` for a given assistant endpoint scope. */
+export function ssrfPolicyForScope(scope: EndpointScope, opts: { enforceHttpsForRestricted?: boolean } = {}): SsrfPolicyOptions {
+  if (privateScope(scope)) {
+    return {
+      allowlist: false,
+      allowPrivate: false,
+      httpsOnly: opts.enforceHttpsForRestricted ?? false,
+      blockClusterInternalPort: isClusterMode(),
+    };
+  }
+  const cluster = isClusterMode();
+  return {
+    allowlist: cluster,
+    allowPrivate: !cluster,
+    httpsOnly: false,
+    blockClusterInternalPort: cluster,
+  };
+}
+
+function mapGuardError(err: unknown, scope: EndpointScope): EndpointGuardError {
+  if (err instanceof EndpointGuardError) return err;
+  if (err instanceof SsrfGuardError) {
+    if (err.code === 'metadata') return metadataRefusal();
+    if (err.code === 'internal_port') return new EndpointGuardError(err.message, 'internal_port');
+    if (privateScope(scope) && (err.code === 'private_address' || err.code === 'scheme')) return privateRefusal();
+    return new EndpointGuardError(err.message, err.code);
+  }
+  return new EndpointGuardError(err instanceof Error ? err.message : String(err));
+}
 
 /** Syntax and literal-address checks, no network. Returns the URL without query, hash and trailing slash. */
 export function validateBaseUrl(raw: unknown, scope: EndpointScope): string {
@@ -70,13 +87,22 @@ export function validateBaseUrl(raw: unknown, scope: EndpointScope): string {
   } catch {
     throw new EndpointGuardError('The base URL is not valid; expected something like https://host/v1');
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new EndpointGuardError('The base URL must start with http:// or https://');
-  if (url.username || url.password) throw new EndpointGuardError('The base URL must not contain a user name or password; enter the key separately');
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new EndpointGuardError('The base URL must start with http:// or https://', 'scheme');
+  }
+  if (url.username || url.password) {
+    throw new EndpointGuardError('The base URL must not contain a user name or password; enter the key separately');
+  }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (BLOCKED_NAMES.has(host) || isMetadataAddress(host)) throw metadataRefusal();
+  if (isMetadataHostname(host)) throw metadataRefusal();
   if (privateScope(scope)) {
     if (url.protocol !== 'https:') throw privateRefusal();
     if (host === 'localhost' || host.endsWith('.localhost') || (isIP(host) && !isPublicAddress(host))) throw privateRefusal();
+  }
+  try {
+    validateUrlSyntax(url.toString(), ssrfPolicyForScope(scope, { enforceHttpsForRestricted: true }));
+  } catch (err) {
+    throw mapGuardError(err, scope);
   }
   url.hash = '';
   url.search = '';
@@ -84,28 +110,35 @@ export function validateBaseUrl(raw: unknown, scope: EndpointScope): string {
 }
 
 /** The per-address policy of a scope, applied to every address a name resolves to (also at connect time). */
-export function assertAllowedAddress(address: string, scope: EndpointScope): void {
-  if (isMetadataAddress(address)) throw metadataRefusal();
-  if (privateScope(scope) && !isPublicAddress(address)) throw privateRefusal();
+export function assertAllowedAddress(address: string, scope: EndpointScope, opts: { hostname?: string; port?: number } = {}): void {
+  try {
+    assertAllowedIp(address, { ...ssrfPolicyForScope(scope), hostname: opts.hostname, port: opts.port });
+  } catch (err) {
+    throw mapGuardError(err, scope);
+  }
 }
 
 const defaultResolver: HostResolver = async (host) => (await lookup(host, { all: true })).map((entry) => entry.address);
 
 /**
  * The full check before a request: syntax, then DNS, every address. A name that does not resolve is refused for
- * the restricted scopes (it cannot be proven public) and left to the request for the others.
+ * restricted scopes (and in cluster mode) and left to the request for trusted single-instance scopes.
  */
 export async function assertAllowedEndpoint(raw: string, scope: EndpointScope, resolve: HostResolver = defaultResolver): Promise<string> {
   const clean = validateBaseUrl(raw, scope);
-  const host = new URL(clean).hostname.replace(/^\[|\]$/g, '');
+  const parsed = new URL(clean);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
   if (isIP(host)) return clean;
   let addresses: string[];
   try {
     addresses = await resolve(host);
   } catch {
-    if (privateScope(scope)) throw new EndpointGuardError('The host name of the base URL could not be resolved');
+    if (privateScope(scope) || isClusterMode()) {
+      throw new EndpointGuardError('The host name of the base URL could not be resolved', 'dns_error');
+    }
     return clean;
   }
-  for (const address of addresses) assertAllowedAddress(address, scope);
+  for (const address of addresses) assertAllowedAddress(address, scope, { hostname: host, port });
   return clean;
 }

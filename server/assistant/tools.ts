@@ -202,6 +202,10 @@ export async function buildAssistantTools(user: User, runMode: AssistantRunMode,
     tokenId: publicSpace !== undefined ? 'assistant-public' : 'assistant',
     ...(publicSpace !== undefined ? { publicSpace } : {}),
     ...(confineSpace !== undefined ? { confineSpace } : {}),
+    authContext: {
+      authKind: publicSpace !== undefined ? 'assistant-public' : 'assistant',
+      runId: context.runId,
+    },
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'folio-assistant', version: '1.0.0' });

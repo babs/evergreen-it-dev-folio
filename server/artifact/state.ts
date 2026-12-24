@@ -8,7 +8,10 @@
  * lives in the parent page's localStorage.
  */
 import { ARTIFACT_LIMITS, type ArtifactState, type ArtifactStatePut } from '../../shared/contracts.js';
-import { query, queryOne, withTransaction } from '../db/pool.js';
+import * as cluster from '../cluster/index.js';
+import { getActiveSpaceContext, SpaceOwnershipLostError } from '../cluster/spaceContext.js';
+import { spaceTx } from '../cluster/spaceTx.js';
+import { query, queryOne } from '../db/pool.js';
 import { HttpError } from '../errors.js';
 
 const NIL_UUID = '00000000-0000-0000-0000-000000000000';
@@ -23,32 +26,47 @@ export async function readArtifactState(pageId: string, userId: string): Promise
   return state;
 }
 
+async function resolveArtifactSpace(pageId: string, spaceHint?: string): Promise<string> {
+  if (spaceHint) return spaceHint;
+  const ctx = getActiveSpaceContext();
+  if (ctx && ctx.kind !== 'none') return ctx.space;
+  const row = await queryOne<{ space_slug: string }>('SELECT space_slug FROM pages_index WHERE id = $1', [pageId]);
+  if (row) return row.space_slug;
+  if (cluster.clusterConfig()?.mode === 'active-active') {
+    throw new SpaceOwnershipLostError('', `missing space context for artifact_state write on page "${pageId}"`);
+  }
+  return '';
+}
+
 /** One key set (or deleted with value null). Throws 413/400 past the limits. Returns the reader's whole state after the write. */
-export async function writeArtifactState(pageId: string, userId: string, put: ArtifactStatePut): Promise<ArtifactState> {
+export async function writeArtifactState(pageId: string, userId: string, put: ArtifactStatePut, spaceHint?: string): Promise<ArtifactState> {
   if (put.key.length > ARTIFACT_LIMITS.maxStateKeyChars) throw new HttpError(400, `a key is at most ${ARTIFACT_LIMITS.maxStateKeyChars} characters`);
   const owner = put.shared ? null : userId;
+  const space = await resolveArtifactSpace(pageId, spaceHint);
   if (put.value === null) {
-    await query(
-      `DELETE FROM artifact_state WHERE page_id = $1 AND coalesce(user_id, '${NIL_UUID}'::uuid) = coalesce($2::uuid, '${NIL_UUID}'::uuid) AND key = $3`,
-      [pageId, owner, put.key],
+    await spaceTx(space, () =>
+      query(
+        `DELETE FROM artifact_state WHERE page_id = $1 AND coalesce(user_id, '${NIL_UUID}'::uuid) = coalesce($2::uuid, '${NIL_UUID}'::uuid) AND key = $3`,
+        [pageId, owner, put.key],
+      ),
     );
     return readArtifactState(pageId, userId);
   }
   const bytes = Buffer.byteLength(put.value, 'utf8');
   if (bytes > ARTIFACT_LIMITS.maxStateValueBytes) throw new HttpError(413, `a value is at most ${ARTIFACT_LIMITS.maxStateValueBytes / 1024} KB`);
-  await withTransaction(async (client) => {
+  await spaceTx(space, async () => {
     // One writer per (page, owner) at a time, so two writes cannot both slip under the total.
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`artifact_state:${pageId}:${owner ?? 'shared'}`]);
-    const total = await client.query<{ total: string | null }>(
+    await query('SELECT pg_advisory_xact_lock(hashtext($1))', [`artifact_state:${pageId}:${owner ?? 'shared'}`]);
+    const total = await query<{ total: string | null }>(
       `SELECT sum(octet_length(key) + octet_length(value)) AS total FROM artifact_state
         WHERE page_id = $1 AND coalesce(user_id, '${NIL_UUID}'::uuid) = coalesce($2::uuid, '${NIL_UUID}'::uuid) AND key <> $3`,
       [pageId, owner, put.key],
     );
-    const used = Number(total.rows[0]?.total ?? 0);
+    const used = Number(total[0]?.total ?? 0);
     if (used + bytes + Buffer.byteLength(put.key, 'utf8') > ARTIFACT_LIMITS.maxStateTotalBytes) {
       throw new HttpError(413, `the ${put.shared ? 'shared' : 'personal'} state of this artifact is limited to ${ARTIFACT_LIMITS.maxStateTotalBytes / 1024 / 1024} MB`);
     }
-    await client.query(
+    await query(
       `INSERT INTO artifact_state (page_id, user_id, key, value, updated_at) VALUES ($1, $2, $3, $4, now())
        ON CONFLICT (page_id, coalesce(user_id, '${NIL_UUID}'::uuid), key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
       [pageId, owner, put.key, put.value],

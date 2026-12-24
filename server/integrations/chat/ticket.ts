@@ -5,8 +5,8 @@
  * link is completed only when Teams hands the popup's one-time code back in an invoke of that same
  * user (links.completeTeamsLink), so a forwarded sign-in URL links nobody.
  */
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { loadEnv } from '../../env.js';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { deriveSecretKey, SECRET_KEY_LABELS } from '../../secretCrypto.js';
 
 export const TICKET_TTL_SECONDS = 10 * 60;
 
@@ -19,10 +19,7 @@ export interface TeamsTicket {
 }
 
 function key(): Buffer {
-  loadEnv();
-  const secret = process.env.FOLIO_SECRET;
-  if (!secret) throw new Error('FOLIO_SECRET is not set');
-  return createHash('sha256').update(`folio-chat-ticket:${secret}`, 'utf8').digest();
+  return deriveSecretKey(SECRET_KEY_LABELS.chatTicket);
 }
 
 export function signTicket(t: TeamsTicket, now = Date.now()): string {

@@ -22,7 +22,7 @@ import { recordPageChange, snapshotPageChange } from './pageChanges.js';
 import * as gitSync from './gitSync.js';
 import * as storage from './storage.js';
 import { substituteTemplate } from './templateVars.js';
-import { removeRepoPath } from './cluster/lateWrite.js';
+import * as spaceFs from './cluster/spaceFs.js';
 
 export { DEFAULT_JOURNAL_FOLDER };
 
@@ -253,7 +253,7 @@ export async function ensureDay(user: User, space: string, date: string, opts: {
       }
       // Anything else after the file was written (not indexed): take the orphan away instead of leaving it behind.
       if (!(err instanceof HttpError)) {
-        for (const ext of ['.md', '.mdx']) await removeRepoPath(nodePath.join(storage.getSpaceDir(space), settings.folder, `${date}${ext}`)).catch(() => undefined);
+        for (const ext of ['.md', '.mdx']) await spaceFs.rm(nodePath.join(storage.getSpaceDir(space), settings.folder, `${date}${ext}`), { force: true }).catch(() => undefined);
       }
       throw err;
     }

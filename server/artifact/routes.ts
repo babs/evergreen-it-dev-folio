@@ -13,6 +13,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { artifactPublishBodySchema, artifactStatePutSchema, type ArtifactPublishBody, type ArtifactPublishResult } from '../../shared/contracts.js';
 import * as session from '../auth/session.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { badRequest } from '../errors.js';
 import { recordPageChange, snapshotPageChange } from '../pageChanges.js';
 import * as storage from '../storage.js';
@@ -68,7 +69,8 @@ async function answer(reply: FastifyReply, run: () => Promise<ArtifactPublishRes
 }
 
 export function registerArtifactRoutes(app: FastifyInstance): void {
-  app.post('/api/spaces/:space/artifacts', { bodyLimit: BODY_LIMIT }, async (request, reply) => {
+  const pageRoute = clusterRoute({ kind: 'page', param: 'id' }, 'member');
+  app.post('/api/spaces/:space/artifacts', { bodyLimit: BODY_LIMIT, ...clusterRoute({ kind: 'param', name: 'space' }, 'member') }, async (request, reply) => {
     const { space } = request.params as { space: string };
     await session.requireSpaceRole(request, space, 'editor');
     session.requireWriteScope(request);
@@ -89,7 +91,7 @@ export function registerArtifactRoutes(app: FastifyInstance): void {
     );
   });
 
-  app.put('/api/pages/:id/artifact', { bodyLimit: BODY_LIMIT }, async (request, reply) => {
+  app.put('/api/pages/:id/artifact', { bodyLimit: BODY_LIMIT, ...pageRoute }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'editor');
     session.requireWriteScope(request);
@@ -98,7 +100,7 @@ export function registerArtifactRoutes(app: FastifyInstance): void {
     return answer(reply, () => replaceArtifact(id, body, request.authUser!, upload, { source: 'web' }), 200);
   });
 
-  app.get('/api/pages/:id/artifact/download', async (request, reply) => {
+  app.get('/api/pages/:id/artifact/download', pageRoute, async (request, reply) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'artifact') throw badRequest('page is not an artifact');
@@ -112,14 +114,14 @@ export function registerArtifactRoutes(app: FastifyInstance): void {
       .send(zip);
   });
 
-  app.get('/api/pages/:id/artifact/state', async (request) => {
+  app.get('/api/pages/:id/artifact/state', pageRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'artifact') throw badRequest('page is not an artifact');
     return readArtifactState(id, request.authUser!.id);
   });
 
-  app.put('/api/pages/:id/artifact/state', async (request) => {
+  app.put('/api/pages/:id/artifact/state', pageRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'artifact') throw badRequest('page is not an artifact');

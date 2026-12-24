@@ -15,8 +15,8 @@ function nested(space: string): boolean {
 
 export function requireWritableSpace(space: string): void {
   if (paused.has(space) && !nested(space)) throw pageSaving();
-  // Cluster mode: refuse space writes while this pod does not currently hold the instance lease.
-  if (cluster.isClusterMode() && !cluster.getHeldLease()) throw pageSaving();
+  // Cluster mode: refuse space writes while this pod does not currently hold the space/instance lease.
+  if (cluster.isClusterMode() && !cluster.getHeldLease(space)) throw pageSaving();
 }
 
 export async function withSpaceWrite<T>(space: string, fn: () => Promise<T>): Promise<T> {

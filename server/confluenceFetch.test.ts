@@ -77,8 +77,8 @@ describe('where the Confluence import connects, and what it sends there', () => 
       user.id,
       { name: user.name, email: user.email },
     );
-    await vi.waitFor(() => expect(['done', 'error']).toContain(getJob(job.id)?.status), 15_000);
-    return getJob(job.id)!;
+    await vi.waitFor(async () => expect(['done', 'error']).toContain((await getJob(job.id))?.status), 15_000);
+    return (await getJob(job.id))!;
   }
 
   it('does not connect to a private or loopback address, and names the setting that allows it', async () => {

@@ -5,7 +5,7 @@ import { getPool, newClusterLeaseClient } from '../db/pool.js';
 import { getLocalSchemaVersion } from '../../db/migrate.js';
 import { withBootLock } from '../bootLock.js';
 import { parseClusterConfig, secretFingerprint } from './config.js';
-import { ClusterCoordinator, runClusterBootMigrations, type CoordinatorHooks, type DrainContext } from './coordinator.js';
+import { ClusterCoordinator, assertNoConflictingClusterMode, runClusterBootMigrations, type CoordinatorHooks, type DrainContext } from './coordinator.js';
 import type { ClusterVersion } from './version.js';
 
 /**
@@ -34,6 +34,10 @@ beforeAll(async () => {
 afterEach(async () => {
   for (const p of pods.splice(0)) await p.kill();
   await getPool().query(`UPDATE cluster_instance_lease SET holder_pod_id = NULL, lease_until = to_timestamp(0) WHERE id = 1`);
+  await getPool().query('DELETE FROM space_owners');
+  await getPool().query('DELETE FROM page_file_generations');
+  await getPool().query('DELETE FROM page_inflight_writes');
+  await getPool().query('DELETE FROM cluster_accepted_hashes');
   await getPool().query('DELETE FROM cluster_pods');
   await getPool().query('DELETE FROM cluster_meta');
   await getPool().query(`DELETE FROM schema_migrations WHERE name LIKE '999_%'`);
@@ -199,7 +203,9 @@ describe('cluster lease (AC3, AC4)', () => {
       const query = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
       (client as unknown as { query: typeof query }).query = async (...args) => {
         const result = await query(...args);
-        if (String(args[0]).includes('term = term + 1')) client.emit('error', new Error('connection lost'));
+        if (String(args[0]).includes('UPDATE cluster_instance_lease') && String(args[0]).includes('SET holder_pod_id = $1')) {
+          client.emit('error', new Error('connection lost'));
+        }
         return result;
       };
       return client;
@@ -434,4 +440,206 @@ describe('boot migrations and the shared secret (AC2)', () => {
     expect(c.fencesCount).toBe(1);
     await waitFor(() => c.fencesCount === 2, fastCfg.leaseTtlMs, 'retry after expiry');
   }, 10_000);
+});
+
+describe('Stage 3 foundations: migration 085, bidirectional term continuity & mode coexistence (010-AC1, 010-AC11)', () => {
+  it('010-AC1: migration 085 schema has all tables/columns and zero foreign keys referencing cluster_pods', async () => {
+    const fks = await getPool().query<{ conname: string }>(
+      `SELECT c.conname
+         FROM pg_constraint c
+         JOIN pg_class ref ON ref.oid = c.confrelid
+         JOIN pg_namespace ns ON ns.oid = ref.relnamespace
+        WHERE c.contype = 'f'
+          AND ns.nspname = current_schema()
+          AND ref.relname = 'cluster_pods'`,
+    );
+    expect(fks.rows).toEqual([]);
+
+    const unlogged = await getPool().query<{ relname: string; relpersistence: string }>(
+      `SELECT c.relname, c.relpersistence
+         FROM pg_class c
+         JOIN pg_namespace ns ON ns.oid = c.relnamespace
+        WHERE ns.nspname = current_schema()
+          AND c.relname IN ('cluster_rate_limits', 'cluster_print_tickets', 'cluster_import_jobs', 'cluster_space_import_progress')
+        ORDER BY c.relname`,
+    );
+    expect(unlogged.rows).toEqual([
+      { relname: 'cluster_import_jobs', relpersistence: 'u' },
+      { relname: 'cluster_print_tickets', relpersistence: 'u' },
+      { relname: 'cluster_rate_limits', relpersistence: 'u' },
+      { relname: 'cluster_space_import_progress', relpersistence: 'u' },
+    ]);
+  });
+
+  it('010-AC1: hot-standby tryClaim advances term strictly above space_owners and all late-write term sources', async () => {
+    await getPool().query(`UPDATE cluster_instance_lease SET term = 3 WHERE id = 1`);
+    await getPool().query(`INSERT INTO space_owners (space_slug, pod_id, term) VALUES ('docs', NULL, 42)`);
+    await getPool().query(
+      `INSERT INTO page_file_generations (space_slug, rel_path, file_sha256, lease_term) VALUES ('docs', 'a.md', 'abc', 15)`,
+    );
+    await getPool().query(
+      `INSERT INTO cluster_accepted_hashes (space_slug, rel_path, file_sha256, lease_term) VALUES ('docs', 'a.md', 'abc', 50)`,
+    );
+
+    const { c } = pod();
+    await c.registerPod();
+    await c.start('standby');
+    await waitFor(() => c.state === 'active', 5_000, 'active with monotonic term');
+    expect(c.term).toBe(51n);
+    expect((await leaseRow()).term).toBe('51');
+  }, 15_000);
+
+  it('010-AC1: symmetric mode lock refuses hot-standby while an active-active pod (even draining) or live space_owners row exists', async () => {
+    // 1. Live draining active-active pod blocks hot-standby registerPod (without inserting a row), tryClaim, and boot migrations.
+    await getPool().query(
+      `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until, draining, cluster_mode)
+       VALUES ('aa-draining', $1, $2, $3, now() + interval '30 seconds', true, 'active-active')`,
+      [me.codeVersion, me.migrationCount, me.maxMigration],
+    );
+    const { c: hs } = pod();
+    await expect(hs.registerPod()).rejects.toThrow(/cannot run hot-standby/);
+    const hsRow = await getPool().query('SELECT id FROM cluster_pods WHERE id = $1', [hs.podId]);
+    expect(hsRow.rows).toEqual([]);
+
+    await expect(
+      runClusterBootMigrations({
+        pool: getPool(),
+        me,
+        secretFingerprint: null,
+        selfPodId: () => hs.podId,
+        syncEnvProviders: async () => {},
+        budgetMs: 1_000,
+        mode: 'hot-standby',
+      }),
+    ).rejects.toThrow(/cannot run hot-standby/);
+
+    // If a hot-standby pod was already registered before the conflict appeared, tryClaim aborts and never claims.
+    await getPool().query(`UPDATE cluster_pods SET lease_until = now() - interval '1 second' WHERE id = 'aa-draining'`);
+    await hs.registerPod();
+    await getPool().query(`UPDATE cluster_pods SET lease_until = now() + interval '30 seconds' WHERE id = 'aa-draining'`);
+    await hs.start('standby');
+    expect(hs.state).toBe('standby');
+    expect((await leaseRow()).holder_pod_id).toBeNull();
+
+    // 2. Live pod holding a space_owners row blocks hot-standby even if cluster_mode were hot-standby.
+    await getPool().query(`UPDATE cluster_pods SET cluster_mode = 'hot-standby' WHERE id = 'aa-draining'`);
+    await getPool().query(`INSERT INTO space_owners (space_slug, pod_id, term) VALUES ('docs', 'aa-draining', 7)`);
+    await expect(assertNoConflictingClusterMode(getPool(), 'hot-standby', hs.podId)).rejects.toThrow(/space_owners/);
+
+    // 3. onRefuse callback runs abortBoot cleanup so a refused pod leaves no live row in cluster_pods.
+    await expect(
+      runClusterBootMigrations({
+        pool: getPool(),
+        me,
+        secretFingerprint: null,
+        selfPodId: () => hs.podId,
+        syncEnvProviders: async () => {},
+        budgetMs: 1_000,
+        mode: 'hot-standby',
+        onRefuse: () => hs.abortBoot(),
+      }),
+    ).rejects.toThrow(/space_owners/);
+    const afterRefuse = await getPool().query<{ live: boolean }>(
+      `SELECT lease_until > now() AS live FROM cluster_pods WHERE id = $1`,
+      [hs.podId],
+    );
+    expect(afterRefuse.rows[0]?.live).toBe(false);
+  }, 15_000);
+
+  it('010-AC1: active-active refuses boot when a Stage 2 instance lease is live (even after its cluster_pods heartbeat expires) or a draining hot-standby pod exists', async () => {
+    const { c: leader } = pod();
+    await leader.registerPod();
+    await leader.start('standby');
+    await waitFor(() => leader.isServing(), 5_000, 'leader active');
+
+    // Expire the leader's cluster_pods heartbeat while cluster_instance_lease remains live (coordinator.test.ts:214-228 shape).
+    leader.freezeRenew(true);
+    await getPool().query(`UPDATE cluster_pods SET lease_until = now() - interval '5 seconds' WHERE id = $1`, [leader.podId]);
+    await expect(assertNoConflictingClusterMode(getPool(), 'active-active', 'aa-pod-1')).rejects.toThrow(/Stage 2 instance lease/);
+
+    // Release instance lease, keep a draining hot-standby pod row live -> still refused.
+    await getPool().query(`UPDATE cluster_instance_lease SET holder_pod_id = NULL, lease_until = to_timestamp(0) WHERE id = 1`);
+    await getPool().query(`UPDATE cluster_pods SET draining = true, lease_until = now() + interval '30 seconds' WHERE id = $1`, [leader.podId]);
+    await expect(assertNoConflictingClusterMode(getPool(), 'active-active', 'aa-pod-1')).rejects.toThrow(/cannot run active-active/);
+
+    // Once all hot-standby pods expire, active-active check passes cleanly.
+    await getPool().query(`UPDATE cluster_pods SET lease_until = now() - interval '1 second' WHERE id = $1`, [leader.podId]);
+    await expect(assertNoConflictingClusterMode(getPool(), 'active-active', 'aa-pod-1')).resolves.toBeUndefined();
+  }, 15_000);
+
+  it('010-AC1: pre-085 Path A allows hot-standby rolling upgrade while active-active refuses live pre-085 pods', async () => {
+    const pre085Schema = `test_pre085_${Date.now().toString(36)}`;
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(`CREATE SCHEMA ${pre085Schema}`);
+      await client.query(`SET search_path TO ${pre085Schema}, public`);
+      // Create minimal 078 cluster tables (without the cluster_mode of 085 or space_owners).
+      await client.query(`
+        CREATE TABLE cluster_pods (
+          id text PRIMARY KEY,
+          code_version text NOT NULL,
+          migration_count integer NOT NULL,
+          max_migration text NOT NULL,
+          started_at timestamptz NOT NULL DEFAULT now(),
+          lease_until timestamptz NOT NULL,
+          draining boolean NOT NULL DEFAULT false,
+          fenced_at timestamptz
+        );
+        CREATE TABLE cluster_instance_lease (
+          id integer PRIMARY KEY CHECK (id = 1),
+          holder_pod_id text,
+          term bigint NOT NULL DEFAULT 0,
+          acquired_at timestamptz,
+          lease_until timestamptz NOT NULL DEFAULT to_timestamp(0),
+          released_at timestamptz
+        );
+        INSERT INTO cluster_instance_lease (id, holder_pod_id, term, lease_until) VALUES (1, NULL, 0, to_timestamp(0));
+        CREATE TABLE page_file_generations (space_slug text, rel_path text, file_sha256 text, lease_term bigint NOT NULL);
+        CREATE TABLE page_inflight_writes (space_slug text, rel_path text, lease_term bigint NOT NULL);
+        CREATE TABLE cluster_accepted_hashes (space_slug text, rel_path text, file_sha256 text, lease_term bigint NOT NULL);
+        CREATE TABLE schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+      `);
+      await client.query(
+        `INSERT INTO cluster_pods (id, code_version, migration_count, max_migration, lease_until)
+         VALUES ('old-078-pod', '0.4.13', 1, '079_cluster_mutation_sources.sql', now() + interval '30 seconds')`,
+      );
+
+      // Path A: hot-standby succeeds without querying cluster_mode or space_owners.
+      await expect(assertNoConflictingClusterMode(client, 'hot-standby', 'new-hs-pod')).resolves.toBeUndefined();
+      // Path B: active-active refuses while any pre-085 pod is live.
+      await expect(assertNoConflictingClusterMode(client, 'active-active', 'new-aa-pod')).rejects.toThrow(/pre-085 pods are live/);
+
+      // Full ClusterCoordinator pre-085 Path A: registerPod uses 078 columns and tryClaim advances term without space_owners.
+      await client.query(`INSERT INTO page_file_generations (space_slug, rel_path, file_sha256, lease_term) VALUES ('docs', 'a.md', 'abc', 11)`);
+      await client.query(`INSERT INTO schema_migrations (name) VALUES ('079_cluster_mutation_sources.sql')`);
+      const preMe: ClusterVersion = { migrationCount: 1, maxMigration: '079_cluster_mutation_sources.sql', codeVersion: '0.4.14' };
+      const prePod = new ClusterCoordinator({
+        config: cfg,
+        me: preMe,
+        hooks: {
+          acquire: async () => {},
+          drain: async () => {},
+          fenceLocal: async () => {},
+          afterRelease: () => {},
+          runMigrations: async () => 'applied',
+          exitHard: () => {},
+        },
+        newClient: () => new Client({ connectionString: process.env.DATABASE_URL, options: `-c search_path=${pre085Schema},public` }),
+        migrationsApplied: true,
+        log: () => undefined,
+      });
+      try {
+        expect(await prePod.registerPod()).toBe(true);
+        await prePod.start('standby');
+        await waitFor(() => prePod.state === 'active', 5_000, 'pre-085 hot-standby active');
+        expect(prePod.term).toBe(12n);
+      } finally {
+        await prePod.kill();
+      }
+    } finally {
+      await client.query(`DROP SCHEMA IF EXISTS ${pre085Schema} CASCADE`).catch(() => undefined);
+      await client.end();
+    }
+  }, 15_000);
 });

@@ -11,6 +11,7 @@ import * as session from './auth/session.js';
 import * as collab from './collab.js';
 import { filesOfHiddenPagesOnly } from './fileAccess.js';
 import * as pageAccess from './pageAccess.js';
+import { withSpaceWrite } from './spaceWrites.js';
 import * as storage from './storage.js';
 import type { CopyScope, PageIndexEntry } from './storage.js';
 import * as tables from './tables/service.js';
@@ -20,14 +21,18 @@ import * as tables from './tables/service.js';
  * hidden pages use matter only then, and finding them reads page texts.
  */
 export async function resolveCopyScope(user: User, source: PageIndexEntry, withChildren: boolean): Promise<CopyScope> {
-  const canAdminister = await session.canAdministerSpace(user, source.space);
-  const hidden = await pageAccess.hiddenPages(user.id, source.space, canAdminister);
-  return {
-    actorId: user.id,
-    hiddenPageIds: new Set(hidden.map((page) => page.id)),
-    privateFiles: withChildren ? await filesOfHiddenPagesOnly(source.space, hidden, user.id) : new Set(),
-    skipAgentFolder: !canAdminister,
-  };
+  // Block concurrent sync merge pauses (holdRestricted) while checking settlement and reading hidden pages' attachments.
+  return withSpaceWrite(source.space, async () => {
+    await storage.requireSettled(source.space);
+    const canAdminister = await session.canAdministerSpace(user, source.space);
+    const hidden = await pageAccess.hiddenPages(user.id, source.space, canAdminister);
+    return {
+      actorId: user.id,
+      hiddenPageIds: new Set(hidden.map((page) => page.id)),
+      privateFiles: withChildren ? await filesOfHiddenPagesOnly(source.space, hidden, user.id) : new Set(),
+      skipAgentFolder: !canAdminister,
+    };
+  });
 }
 
 /**

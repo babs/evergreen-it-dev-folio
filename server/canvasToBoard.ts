@@ -32,9 +32,10 @@
  * What is lost is counted in a CanvasConversionReport (the dialog shows it
  * before and after).
  */
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Code, List, ListItem, Nodes, PhrasingContent, Root, Table } from 'mdast';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import type { CanvasConversionLoss, CanvasConversionReport, CanvasDocument, CanvasFileTarget, CanvasNode } from '../shared/contracts.js';
 import { groupMembership, normalizeHex, resolveCanvasColor, tintHex } from '../shared/canvas/index.js';
 import { phrasingToPlainText } from '../shared/inlineText.js';
@@ -379,9 +380,15 @@ export async function readCanvasPictures(
     const abs = path.join(root, ...target.path.split('/'));
     if (!abs.startsWith(root + path.sep)) continue;
     if (!(await isInsideOwnRepo(abs))) continue;
-    const stat = await fs.lstat(abs).catch(() => null);
+    const stat = await spaceFs.lstat(abs).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return null;
+    });
     if (!stat?.isFile() || stat.size > IMAGE_MAX_BYTES || total + stat.size > IMAGES_MAX_BYTES) continue;
-    const bytes = await fs.readFile(abs).catch(() => null);
+    const bytes = await spaceFs.readFile(abs).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return null;
+    });
     if (!bytes) continue;
     total += bytes.length;
     out.set(target.path, { mimeType: mime, dataURL: `data:${mime};base64,${bytes.toString('base64')}` });

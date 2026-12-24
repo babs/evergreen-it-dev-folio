@@ -30,8 +30,10 @@ import type { User } from '../shared/contracts.js';
 import * as authStore from './auth/store.js';
 import * as session from './auth/session.js';
 import { setUpTestSchema, deleteTestSpace } from './db/testSchema.js';
-import { HttpError } from './errors.js';
-import { normalizeFilePath, referencedFiles, registerFileRoutes } from './fileAccess.js';
+import { HttpError, pageSaving } from './errors.js';
+import { __clearFileReferenceCacheForTests, normalizeFilePath, readRepositoryCover, referencedFiles, registerFileRoutes, userMayReadFile } from './fileAccess.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import * as pageAccess from './pageAccess.js';
 import { SANDBOX_CSP } from './safeServe.js';
 import * as shares from './shares.js';
@@ -102,6 +104,7 @@ describe('F-01: GET /files/:space/* follows page access and the share boundary',
   let space: string;
   let spaceDir: string;
   let owner: User;
+  let viewerUser: User;
   let viewerCookie: string;
   let ownerCookie: string;
   let outsiderCookie: string;
@@ -138,7 +141,8 @@ describe('F-01: GET /files/:space/* follows page access and the share boundary',
     teardownSchema = await setUpTestSchema();
     const stamp = Date.now();
     owner = await authStore.createUser({ email: `files-owner-${stamp}@example.com`, name: 'Owner', passwordHash: 'x', isAdmin: false });
-    const viewer = await authStore.createUser({ email: `files-viewer-${stamp}@example.com`, name: 'Viewer', passwordHash: 'x', isAdmin: false });
+    viewerUser = await authStore.createUser({ email: `files-viewer-${stamp}@example.com`, name: 'Viewer', passwordHash: 'x', isAdmin: false });
+    const viewer = viewerUser;
     const outsider = await authStore.createUser({ email: `files-outsider-${stamp}@example.com`, name: 'Outsider', passwordHash: 'x', isAdmin: false });
     space = (await storage.createSpace(`Files ACL ${stamp}`, owner.id)).slug;
     spaceDir = storage.getSpaceDir(space);
@@ -583,6 +587,294 @@ describe('F-01: GET /files/:space/* follows page access and the share boundary',
       expect(res.statusCode).toBe(200);
       expect(header(res, 'content-type')).toBe('image/png');
       expect(res.rawPayload.equals(PNG)).toBe(true);
+    });
+  });
+
+  describe('010-AC2 / 010-AC11: spaceFs.openRead streaming, Range/416/304/HEAD/empty fd cleanup, and pageReferences error propagation', () => {
+    function header(res: { headers: Record<string, unknown> }, name: string): string {
+      return String(res.headers[name] ?? '');
+    }
+
+    async function fetchFile(rel: string, init: { cookie?: string; method?: 'GET' | 'HEAD'; headers?: Record<string, string> } = {}) {
+      return app.inject({
+        method: init.method ?? 'GET',
+        url: `/files/${space}/${rel}`,
+        headers: { cookie: init.cookie ?? viewerCookie, ...init.headers },
+      });
+    }
+
+    it('010-AC2: Range/206/416/304/HEAD/size===0 all close their open FileHandle with zero fd leaks', async () => {
+      const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyz');
+      await putFile('ac2/sample.txt', payload);
+      await putFile('ac2/empty.txt', Buffer.alloc(0));
+
+      let openCount = 0;
+      let closeCount = 0;
+      const origOpenRead = spaceFs.openRead;
+      const openSpy = vi.spyOn(spaceFs, 'openRead').mockImplementation(async (abs) => {
+        const res = await origOpenRead(abs);
+        openCount += 1;
+        const origClose = res.fh.close.bind(res.fh);
+        let closed = false;
+        res.fh.close = async () => {
+          if (!closed) {
+            closed = true;
+            closeCount += 1;
+          }
+          return origClose();
+        };
+        return res;
+      });
+
+      try {
+        // 1. Full GET (streaming handoff + autoClose)
+        const full = await fetchFile('ac2/sample.txt');
+        expect(full.statusCode).toBe(200);
+        expect(full.rawPayload.equals(payload)).toBe(true);
+        expect(header(full, 'accept-ranges')).toBe('bytes');
+        expect(header(full, 'cache-control')).toBe('private, no-cache');
+        const etag = header(full, 'etag');
+        const lastMod = header(full, 'last-modified');
+
+        // 2. Partial Range 206 (bounded, open-ended, suffix)
+        const r1 = await fetchFile('ac2/sample.txt', { headers: { range: 'bytes=0-9' } });
+        expect(r1.statusCode).toBe(206);
+        expect(header(r1, 'cache-control')).toBe('private, no-cache');
+        expect(header(r1, 'content-range')).toBe(`bytes 0-9/${payload.length}`);
+        expect(r1.body).toBe('0123456789');
+
+        const r2 = await fetchFile('ac2/sample.txt', { headers: { range: 'bytes=30-' } });
+        expect(r2.statusCode).toBe(206);
+        expect(r2.body).toBe('uvwxyz');
+
+        const r3 = await fetchFile('ac2/sample.txt', { headers: { range: 'bytes=-6' } });
+        expect(r3.statusCode).toBe(206);
+        expect(r3.body).toBe('uvwxyz');
+
+        // 3. Unsatisfiable Range 416 (must close fh in finally)
+        const r416 = await fetchFile('ac2/sample.txt', { headers: { range: `bytes=${payload.length + 10}-` } });
+        expect(r416.statusCode).toBe(416);
+        expect(header(r416, 'content-range')).toBe(`bytes */${payload.length}`);
+
+        const r416Empty = await fetchFile('ac2/empty.txt', { headers: { range: 'bytes=0-0' } });
+        expect(r416Empty.statusCode).toBe(416);
+        expect(header(r416Empty, 'content-range')).toBe('bytes */0');
+
+        // 4. Conditional 304 (If-None-Match and If-Modified-Since, must close fh in finally)
+        const r304Etag = await fetchFile('ac2/sample.txt', { headers: { 'if-none-match': etag } });
+        expect(r304Etag.statusCode).toBe(304);
+        expect(header(r304Etag, 'cache-control')).toBe('private, no-cache');
+        expect(r304Etag.body).toBe('');
+
+        const r304Ims = await fetchFile('ac2/sample.txt', { headers: { 'if-modified-since': lastMod } });
+        expect(r304Ims.statusCode).toBe(304);
+        expect(header(r304Ims, 'cache-control')).toBe('private, no-cache');
+
+        // 5. HEAD (must preserve Content-Length and close fh in finally without streaming)
+        const head = await fetchFile('ac2/sample.txt', { method: 'HEAD' });
+        expect(head.statusCode).toBe(200);
+        expect(head.body).toBe('');
+        expect(header(head, 'content-length')).toBe(String(payload.length));
+        expect(header(head, 'cache-control')).toBe('private, no-cache');
+
+        // 6. Empty file (stat.size === 0: must not throw ERR_OUT_OF_RANGE and must close fh in finally)
+        const empty = await fetchFile('ac2/empty.txt');
+        expect(empty.statusCode).toBe(200);
+        expect(empty.rawPayload.byteLength).toBe(0);
+        expect(header(empty, 'content-length')).toBe('0');
+
+        // 7. readRepositoryCover closes its FileHandle cleanly
+        const cover = await readRepositoryCover(guide, owner, 'guide/diagram.png', 1024 * 1024);
+        expect(cover?.toString('utf8')).toBe('DIAGRAM');
+
+        // Allow autoClose streams a tick to invoke fh.close()
+        await new Promise((r) => setTimeout(r, 25));
+        expect(openCount).toBe(11);
+        expect(closeCount).toBe(openCount);
+      } finally {
+        openSpy.mockRestore();
+      }
+    });
+
+    it('010-AC2: pageReferences does not cache an empty reference list on a transient PG error', async () => {
+      __clearFileReferenceCacheForTests();
+      const token = await shareToken(guide.id);
+      const pgErr = Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' });
+      const spy = vi.spyOn(spaceFs, 'readTextFileOptional').mockRejectedValueOnce(pgErr);
+      try {
+        const failed = await app.inject({ method: 'GET', url: `/files/${space}/guide/diagram.png?share=${token}` });
+        expect(failed.statusCode).toBe(500);
+      } finally {
+        spy.mockRestore();
+      }
+      // Next call must NOT see a cached empty reference set; the diagram is served cleanly.
+      const recovered = await app.inject({ method: 'GET', url: `/files/${space}/guide/diagram.png?share=${token}` });
+      expect(recovered.statusCode).toBe(200);
+      expect(recovered.body).toBe('DIAGRAM');
+    });
+
+    it('v0.4.16: userMayReadFile propagates SpaceOwnershipLostError and 503 pageSaving instead of returning false', async () => {
+      __clearFileReferenceCacheForTests();
+      const check = userMayReadFile(viewerUser, space);
+      // Normal hidden-page attachment denial returns false (404).
+      expect(await check('secret/chart.png')).toBe(false);
+
+      const ownershipSpy = vi.spyOn(spaceFs, 'readTextFileOptional').mockRejectedValueOnce(new SpaceOwnershipLostError(space));
+      try {
+        __clearFileReferenceCacheForTests();
+        await expect(check('secret/chart.png')).rejects.toBeInstanceOf(SpaceOwnershipLostError);
+      } finally {
+        ownershipSpy.mockRestore();
+      }
+
+      const savingSpy = vi.spyOn(spaceFs, 'readTextFileOptional').mockRejectedValueOnce(pageSaving());
+      try {
+        __clearFileReferenceCacheForTests();
+        await expect(check('secret/chart.png')).rejects.toMatchObject({ status: 503, code: 'page_saving' });
+      } finally {
+        savingSpy.mockRestore();
+      }
+    });
+
+    it('v0.4.16: closedFiles fails closed with 503 page_saving when a trashed restricted page moves between lstat and readTextFile', async () => {
+      const { purgeTrashItem, requireVisibleRow } = await import('./trash/service.js');
+      const { requireUnindexedFileAccess } = await import('./fileAccess.js');
+      const root = storage.getSpaceDir(space);
+      const privAttach = 'trashed-race/private.png';
+      await fs.mkdir(path.join(root, 'trashed-race'), { recursive: true });
+      await fs.writeFile(path.join(root, privAttach), 'TRASHED-PRIVATE');
+      const created = await storage.createPage({
+        space,
+        parentPath: '',
+        title: 'Trashed Race Secret',
+        kind: 'doc',
+      });
+      await fs.writeFile(path.join(root, created.path), `# Secret\n\n![](${privAttach})\n`, 'utf8');
+      await storage.scanSpace(space);
+      await pageAccess.setAccess(owner, await storage.requireEntry(created.id), 'restricted', []);
+      const trashId = await storage.deletePage(created.id, owner.id, async () => undefined);
+      const trashRow = await requireVisibleRow(owner, trashId, false);
+      try {
+        // Baseline: viewer cannot read the attachment while the restricted page sits in trash.
+        await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).rejects.toMatchObject({ status: 404 });
+
+        // Bump mtime so closedFiles's stat cache misses, then simulate concurrent restore moving the trashed file after lstat.
+        const { getTrashRoot } = await import('./trash/paths.js');
+        const future = new Date(Date.now() + 5_000);
+        await fs.utimes(path.join(getTrashRoot(), trashRow.trash_path), future, future);
+        const enoent = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        const origRead = spaceFs.readTextFile;
+        const readSpy = vi.spyOn(spaceFs, 'readTextFile').mockImplementation(async (abs: string) => {
+          if (abs.includes(trashRow.trash_path)) throw enoent;
+          return origRead(abs);
+        });
+        try {
+          await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).rejects.toMatchObject({
+            status: 503,
+            code: 'page_saving',
+          });
+          await expect(userMayReadFile(viewerUser, space)(privAttach)).rejects.toMatchObject({
+            status: 503,
+            code: 'page_saving',
+          });
+        } finally {
+          readSpy.mockRestore();
+        }
+
+        // Simulate concurrent restore moving the trashed file between locate's lstat and referencesOf's lstat: fails closed 503.
+        const trashedAbs = path.join(getTrashRoot(), trashRow.trash_path);
+        const movedTempAbs = `${trashedAbs}.moved-for-test`;
+        const origLstat = spaceFs.lstat;
+        let lstatSeen = 0;
+        const lstatSpy = vi.spyOn(spaceFs, 'lstat').mockImplementation(async (abs: string) => {
+          const st = await origLstat(abs);
+          if (abs === trashedAbs) {
+            lstatSeen += 1;
+            if (lstatSeen === 1) await fs.rename(trashedAbs, movedTempAbs);
+          }
+          return st;
+        });
+        try {
+          await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).rejects.toMatchObject({
+            status: 503,
+            code: 'page_saving',
+          });
+        } finally {
+          lstatSpy.mockRestore();
+        }
+
+        // When the trashed file is already absent before locate runs (e.g. already purged), does NOT fail with 503.
+        try {
+          await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).resolves.toBeUndefined();
+        } finally {
+          await fs.rename(movedTempAbs, trashedAbs).catch(() => undefined);
+        }
+
+        // Aborted/rolled-back restore (ENOENT on 2nd lstat, then file is back) and transient EIO both fail closed.
+        let rollbackSeen = 0;
+        const rollbackSpy = vi.spyOn(spaceFs, 'lstat').mockImplementation(async (abs: string) => {
+          if (abs === trashedAbs) {
+            rollbackSeen += 1;
+            if (rollbackSeen === 2) throw enoent;
+          }
+          return origLstat(abs);
+        });
+        try {
+          await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).rejects.toMatchObject({
+            status: 503,
+            code: 'page_saving',
+          });
+        } finally {
+          rollbackSpy.mockRestore();
+        }
+
+        const eio = Object.assign(new Error('EIO'), { code: 'EIO' });
+        let eioSeen = 0;
+        const eioSpy = vi.spyOn(spaceFs, 'lstat').mockImplementation(async (abs: string) => {
+          if (abs === trashedAbs) {
+            eioSeen += 1;
+            if (eioSeen === 2) throw eio;
+          }
+          return origLstat(abs);
+        });
+        try {
+          await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).rejects.toMatchObject({ code: 'EIO' });
+        } finally {
+          eioSpy.mockRestore();
+        }
+
+        // Child directory observed present during locate disappearing before walk's readdir fails closed 503.
+        const childDirAbs = path.join(path.dirname(trashedAbs), path.posix.basename(storage.relPathStem(trashRow.orig_path, 'doc')));
+        await fs.mkdir(childDirAbs, { recursive: true });
+        await fs.writeFile(path.join(childDirAbs, 'sub.md'), `# Sub\n\n![](${privAttach})\n`, 'utf8');
+        const origReaddir = spaceFs.readdir;
+        const readdirSpy = vi.spyOn(spaceFs, 'readdir').mockImplementation(((abs: string, opts?: unknown) => {
+          if (abs === childDirAbs) return Promise.reject(enoent);
+          return (origReaddir as (a: string, o?: unknown) => Promise<unknown>)(abs, opts);
+        }) as typeof spaceFs.readdir);
+        try {
+          await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).rejects.toMatchObject({
+            status: 503,
+            code: 'page_saving',
+          });
+        } finally {
+          readdirSpy.mockRestore();
+          await fs.rm(childDirAbs, { recursive: true, force: true }).catch(() => undefined);
+        }
+
+        // Plain file at the trashed page's stem (e.g. LICENSE alongside trashed LICENSE.md) must NOT trigger 503.
+        const stemFileAbs = path.join(root, storage.relPathStem(trashRow.orig_path, 'doc'));
+        await fs.writeFile(stemFileAbs, 'PLAIN-FILE-AT-STEM\n', 'utf8');
+        try {
+          await expect(requireUnindexedFileAccess(viewerUser, space, privAttach)).rejects.toMatchObject({ status: 404 });
+          await expect(requireUnindexedFileAccess(viewerUser, space, 'misc/notes.txt')).resolves.toBeUndefined();
+        } finally {
+          await fs.rm(stemFileAbs, { force: true }).catch(() => undefined);
+        }
+      } finally {
+        await purgeTrashItem(owner, trashId, false).catch(() => undefined);
+        await fs.rm(path.join(root, 'trashed-race'), { recursive: true, force: true });
+      }
     });
   });
 });

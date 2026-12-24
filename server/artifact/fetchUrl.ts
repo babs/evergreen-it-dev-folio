@@ -63,9 +63,10 @@ function getOnce(url: URL, deadline: number, maxBytes: number): Promise<{ status
     const remaining = deadline - Date.now();
     if (remaining <= 0) return reject(new ArtifactImportError('badUrl', 'The download timed out.'));
     const mod = url.protocol === 'https:' ? https : http;
+    // agent: false: with NODE_USE_ENV_PROXY=1 the global agent hands the name to the proxy and guardedLookup never runs.
     const req = mod.request(
       url,
-      { method: 'GET', headers: { accept: '*/*', 'user-agent': 'Folio-Artifact-Import/1' }, lookup: guardedLookup, timeout: remaining },
+      { method: 'GET', headers: { accept: '*/*', 'user-agent': 'Folio-Artifact-Import/1' }, lookup: guardedLookup, agent: false, timeout: remaining },
       (res) => {
         const status = res.statusCode ?? 0;
         const contentType = String(res.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();

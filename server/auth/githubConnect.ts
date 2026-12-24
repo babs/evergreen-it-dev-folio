@@ -39,6 +39,7 @@ import { publicUrlOrOrigin, requestOrigin } from '../publicUrl.js';
 import { decryptSecret, encryptSecret, hasSecretConfigured } from '../secretCrypto.js';
 import * as userGitCredentials from '../userGitCredentials.js';
 import { recordAudit } from '../audit.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { isDemoMode } from '../demo.js';
 import { safeReturnPath } from './returnPath.js';
 
@@ -240,7 +241,8 @@ async function cookieUser(request: FastifyRequest) {
 }
 
 export function registerGitHubConnectRoutes(app: FastifyInstance): void {
-  app.get(GITHUB_CONNECT_START_PATH, async (request, reply) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  app.get(GITHUB_CONNECT_START_PATH, noneRoute, async (request, reply) => {
     const returnTo = safeReturnPath((request.query as { returnTo?: unknown }).returnTo);
     if (isDemoMode()) return redirectBack(reply, request, 'demo', returnTo);
     if (!isGitHubConnectEnabled()) return redirectBack(reply, request, 'disabled', returnTo);
@@ -262,7 +264,7 @@ export function registerGitHubConnectRoutes(app: FastifyInstance): void {
     reply.redirect(url.toString());
   });
 
-  app.get(GITHUB_CONNECT_CALLBACK_PATH, async (request, reply) => {
+  app.get(GITHUB_CONNECT_CALLBACK_PATH, noneRoute, async (request, reply) => {
     const payload = readStateCookie(request);
     clearStateCookie(reply);
     const returnTo = payload?.returnTo ?? '/';

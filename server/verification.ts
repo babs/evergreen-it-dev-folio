@@ -28,6 +28,7 @@ import {
   type PageVerification,
 } from '../shared/verification.js';
 import { query, queryOne } from './db/pool.js';
+import { runWithSingleRunnerLock } from './cluster/singleRunner.js';
 import { badRequest } from './errors.js';
 import { deliverToPage } from './notifications/dispatch.js';
 import * as notificationStore from './notifications/store.js';
@@ -239,9 +240,9 @@ let reminderTimers: { first: NodeJS.Timeout; daily: NodeJS.Timeout } | undefined
 export function startReviewReminders(): void {
   if (reminderTimers) return;
   const tick = (): void => {
-    void runReviewReminders()
-      .then((run) => {
-        if (run.overdue > 0) {
+    void runWithSingleRunnerLock('review-reminders', () => runReviewReminders())
+      .then(({ ran, result: run }) => {
+        if (ran && run && run.overdue > 0) {
           // eslint-disable-next-line no-console
           console.log(`[verification] review reminders: ${run.overdue} overdue, ${run.reminded} reminded (${run.notifications} notifications), ${run.throttled} within the week, ${run.unreachable} unreachable`);
         }

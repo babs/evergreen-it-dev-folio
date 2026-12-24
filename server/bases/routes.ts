@@ -19,6 +19,7 @@ import { parseBaseConfig } from '../../shared/bases/parse.js';
 import { userViewer } from '../accessSql.js';
 import { recordAudit } from '../audit.js';
 import * as session from '../auth/session.js';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import { badRequest } from '../errors.js';
 import * as gitSync from '../gitSync.js';
 import * as storage from '../storage.js';
@@ -97,7 +98,8 @@ export async function answerBase(
 }
 
 export function registerBaseRoutes(app: FastifyInstance): void {
-  app.get('/api/pages/:id/base', async (request) => {
+  const pageRoute = clusterRoute({ kind: 'page', param: 'id' }, 'member');
+  app.get('/api/pages/:id/base', pageRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'base') throw badRequest('page is not a base');
@@ -110,7 +112,7 @@ export function registerBaseRoutes(app: FastifyInstance): void {
     });
   });
 
-  app.get('/api/pages/:id/base/source', async (request) => {
+  app.get('/api/pages/:id/base/source', pageRoute, async (request) => {
     const { id } = request.params as { id: string };
     const entry = await session.requirePageRole(request, id, 'viewer');
     if (entry.kind !== 'base') throw badRequest('page is not a base');
@@ -118,7 +120,7 @@ export function registerBaseRoutes(app: FastifyInstance): void {
     return sourceResponse(text, await mayEditPage(request, entry));
   });
 
-  app.put('/api/pages/:id/base', async (request, reply: FastifyReply) => {
+  app.put('/api/pages/:id/base', pageRoute, async (request, reply: FastifyReply) => {
     const { id } = request.params as { id: string };
     const body = parseBody(writeBodySchema, request.body);
     const entry = await session.requirePageRole(request, id, 'editor');
@@ -139,7 +141,7 @@ export function registerBaseRoutes(app: FastifyInstance): void {
     }
   });
 
-  app.post('/api/spaces/:space/base/preview', async (request) => {
+  app.post('/api/spaces/:space/base/preview', clusterRoute({ kind: 'param', name: 'space' }, 'member'), async (request) => {
     const { space } = request.params as { space: string };
     const body = parseBody(previewBodySchema, request.body);
     await session.requireSpaceRole(request, space, 'viewer');

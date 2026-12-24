@@ -29,9 +29,11 @@
  * caller may read (accessSql.ts visiblePagesSql, `_templates/` excluded like
  * every other index read).
  */
-import fs from 'node:fs/promises';
 import type { SpaceFileInfo, SpaceFilesResponse } from '../shared/contracts.js';
 import { sqlParam, visiblePagesSql, type PageViewer } from './accessSql.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
+import { spaceTx } from './cluster/spaceTx.js';
 import { query, queryOne } from './db/pool.js';
 import * as pageIndex from './indexV2/store.js';
 
@@ -71,11 +73,13 @@ export function isUnlistedFilePath(relPath: string): boolean {
 async function upsertRows(space: string, rows: ScannedFile[]): Promise<void> {
   for (let i = 0; i < rows.length; i += WRITE_CHUNK) {
     const chunk = rows.slice(i, i + WRITE_CHUNK);
-    await query(
-      `INSERT INTO space_files (space_slug, path, size, mtime)
-       SELECT $1, * FROM unnest($2::text[], $3::bigint[], $4::timestamptz[])
-       ON CONFLICT (space_slug, path) DO UPDATE SET size = EXCLUDED.size, mtime = EXCLUDED.mtime, sha256 = NULL`,
-      [space, chunk.map((r) => r.path), chunk.map((r) => r.size), chunk.map((r) => r.mtime)],
+    await spaceTx(space, () =>
+      query(
+        `INSERT INTO space_files (space_slug, path, size, mtime)
+         SELECT $1, * FROM unnest($2::text[], $3::bigint[], $4::timestamptz[])
+         ON CONFLICT (space_slug, path) DO UPDATE SET size = EXCLUDED.size, mtime = EXCLUDED.mtime, sha256 = NULL`,
+        [space, chunk.map((r) => r.path), chunk.map((r) => r.size), chunk.map((r) => r.mtime)],
+      ),
     );
   }
 }
@@ -107,7 +111,8 @@ export async function syncScannedFiles(space: string, files: readonly ScannedFil
   const removed = existing.map((r) => r.path).filter((p) => !seen.has(p));
   if (write.length > 0) await upsertRows(space, write);
   for (let i = 0; i < removed.length; i += WRITE_CHUNK) {
-    await query('DELETE FROM space_files WHERE space_slug = $1 AND path = ANY($2::text[])', [space, removed.slice(i, i + WRITE_CHUNK)]);
+    const chunk = removed.slice(i, i + WRITE_CHUNK);
+    await spaceTx(space, () => query('DELETE FROM space_files WHERE space_slug = $1 AND path = ANY($2::text[])', [space, chunk]));
   }
   return { added, removed, changed, total: seen.size };
 }
@@ -143,11 +148,15 @@ export async function addScannedFiles(space: string, files: readonly ScannedFile
 export async function recordFile(space: string, relPath: string, abs: string): Promise<void> {
   try {
     if (!storable(relPath) || isUnlistedFilePath(relPath)) return;
-    const st = await fs.lstat(abs).catch(() => null);
+    const st = await spaceFs.lstat(abs).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return null;
+    });
     if (!st || !st.isFile()) return;
     await upsertRows(space, [{ path: relPath, size: st.size, mtime: st.mtime }]);
     await pageIndex.resolveLinks(space, { changedPaths: [relPath] });
   } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     // eslint-disable-next-line no-console
     console.error(`[files] could not index ${space}/${relPath}:`, err);
   }

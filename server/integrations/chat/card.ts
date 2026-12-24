@@ -48,6 +48,13 @@ import { replaceWikilinks, type WikilinkToken } from '../../../shared/ofm/scan.j
 import { excerptFromMarkdown } from '../../shareMeta.js';
 import * as storage from '../../storage.js';
 import type { PageIndexEntry } from '../../storage.js';
+import * as cluster from '../../cluster/index.js';
+import {
+  fetchRemoteChatCard,
+  getInternalRpcTransport,
+  resolveSpaceExecutionTarget,
+} from '../../cluster/internalRpc.js';
+import { runWithSpaceContext } from '../../cluster/spaceContext.js';
 
 export const EXCERPT_MAX_CHARS = 300;
 export const MAX_HEADINGS = 6;
@@ -445,12 +452,95 @@ export async function buildChatCard(rawUrl: string, viewer: User | null, originF
   return buildCardForTarget(rawUrl, target, viewer);
 }
 
-export async function buildCardForTarget(rawUrl: string, target: FolioTarget, viewer: User | null): Promise<ChatCardResult> {
+async function buildCardForTargetLocal(rawUrl: string, target: FolioTarget, viewer: User | null): Promise<ChatCardResult> {
   if (target.type === 'share') return shareCard(rawUrl, target.token, target.pageId);
   if (target.type === 'public') return publicCard(rawUrl, target);
   if (!viewer || viewer.disabled) return { status: 'signin', url: rawUrl };
   if (target.type === 'page') return memberPageCard(rawUrl, viewer, target.pageId);
   return memberSpaceCard(rawUrl, viewer, target.space);
+}
+
+/** Resolves the target space using PG-only authorization checks before claiming or calling remote owner RPC. */
+async function resolveAuthorizedCardSpace(
+  rawUrl: string,
+  target: FolioTarget,
+  viewer: User | null,
+): Promise<{ space: string } | { immediate: ChatCardResult }> {
+  if (target.type === 'share') {
+    const scope = await resolveShareScope(target.token).catch(() => undefined);
+    if (!scope) return { immediate: { status: 'noaccess', url: rawUrl } };
+    if (target.pageId && target.pageId !== scope.root.id && !scope.collected.ids.has(target.pageId)) {
+      return { immediate: { status: 'noaccess', url: rawUrl } };
+    }
+    return { space: scope.root.space };
+  }
+  if (target.type === 'public') {
+    const pageId = target.pageId ?? (await publicHomePageId(target.site.slug));
+    if (!pageId) {
+      return {
+        immediate: {
+          status: 'ok',
+          url: rawUrl,
+          title: target.site.name,
+          icon: KIND_ICON.space,
+          kind: 'space',
+          breadcrumb: [],
+          access: 'public',
+        },
+      };
+    }
+    const entry = await storage.getEntry(pageId).catch(() => undefined);
+    if (!entry || entry.space !== target.site.slug || !(await isPublicPage({ id: entry.id, space: entry.space, relPath: entry.relPath }))) {
+      return { immediate: { status: 'noaccess', url: rawUrl } };
+    }
+    return { space: target.site.slug };
+  }
+  if (!viewer || viewer.disabled) return { immediate: { status: 'signin', url: rawUrl } };
+  if (target.type === 'page') {
+    const entry = await storage.getEntry(target.pageId).catch(() => undefined);
+    if (!entry) return { immediate: { status: 'noaccess', url: rawUrl } };
+    if (!(await session.effectivePageRole(viewer, entry))) return { immediate: { status: 'noaccess', url: rawUrl } };
+    return { space: entry.space };
+  }
+  if (!(await storage.spaceExists(target.space)) || !(await session.effectiveRole(viewer, target.space))) {
+    return { immediate: { status: 'noaccess', url: rawUrl } };
+  }
+  return { space: target.space };
+}
+
+export async function buildCardForTarget(
+  rawUrl: string,
+  target: FolioTarget,
+  viewer: User | null,
+  opts: { isInternalRpc?: boolean } = {},
+): Promise<ChatCardResult> {
+  if (cluster.clusterConfig()?.mode !== 'active-active' || opts.isInternalRpc) {
+    return buildCardForTargetLocal(rawUrl, target, viewer);
+  }
+
+  const resolved = await resolveAuthorizedCardSpace(rawUrl, target, viewer);
+  if ('immediate' in resolved) return resolved.immediate;
+
+  const transport = getInternalRpcTransport();
+  if (transport) {
+    const execTarget = await resolveSpaceExecutionTarget(resolved.space, transport);
+    if (execTarget.kind === 'remote') {
+      return fetchRemoteChatCard({ space: resolved.space, rawUrl, target, viewer, transport });
+    }
+    return runWithSpaceContext(
+      { kind: 'space', space: resolved.space, term: execTarget.term, generation: execTarget.generation },
+      () => buildCardForTargetLocal(rawUrl, target, viewer),
+    );
+  }
+
+  const lease = cluster.getHeldLease(resolved.space);
+  if (lease) {
+    return runWithSpaceContext(
+      { kind: 'space', space: resolved.space, term: lease.term, generation: lease.generation },
+      () => buildCardForTargetLocal(rawUrl, target, viewer),
+    );
+  }
+  return buildCardForTargetLocal(rawUrl, target, viewer);
 }
 
 /** The instance base URL (PUBLIC_URL, else the request origin), no trailing slash. */

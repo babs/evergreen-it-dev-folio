@@ -27,7 +27,7 @@
  * to publish /etc/passwd as a site stylesheet).
  */
 import { createHash } from 'node:crypto';
-import fs from 'node:fs/promises';
+import type { Stats } from 'node:fs';
 import path from 'node:path';
 import {
   APPEARANCE_DIR,
@@ -45,6 +45,8 @@ import {
   type SpaceAppearanceResponse,
 } from '../shared/contracts.js';
 import { sanitizeSiteCss, siteAssetNameFromRef } from '../shared/siteCss.js';
+import { spaceTx } from './cluster/spaceTx.js';
+import { query } from './db/pool.js';
 import { withSpaceLock } from './db/redis.js';
 import { ensureSidecarDirs } from './propsSidecar.js';
 import { badRequest, conflict, HttpError, notFound } from './errors.js';
@@ -55,7 +57,8 @@ import type { GitIdentity } from './git.js';
 import * as gitSync from './gitSync.js';
 import { classifyForServing, contentDisposition, SANDBOX_CSP } from './safeServe.js';
 import * as storage from './storage.js';
-import { readRepoBytes, readRepoTextFile, removeRepoPath } from './cluster/lateWrite.js';
+import { SpaceOwnershipLostError } from './cluster/spaceContext.js';
+import * as spaceFs from './cluster/spaceFs.js';
 import { assertInsideOwnRepo, isInsideOwnRepo } from './repoBoundary.js';
 
 export const APPEARANCE_FILES: readonly AppearanceFile[] = ['site.json', 'site.css', 'export.css', 'pdf-header.html', 'pdf-footer.html'];
@@ -94,14 +97,15 @@ function repoRelPath(space: string, ...parts: string[]): string {
 type Kind = 'file' | 'dir';
 
 /** lstat that answers null for "missing" and for anything that is not a plain file/dir of the expected kind (symlinks included). */
-async function plainStat(abs: string, kind: Kind): Promise<import('node:fs').Stats | null> {
+async function plainStat(abs: string, kind: Kind): Promise<Stats | null> {
   try {
     await assertInsideOwnRepo(abs);
-    const st = await fs.lstat(abs);
+    const st = await spaceFs.lstat(abs);
     if (st.isSymbolicLink()) return null;
     if (kind === 'file' ? !st.isFile() : !st.isDirectory()) return null;
     return st;
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return null;
   }
 }
@@ -110,16 +114,17 @@ async function plainStat(abs: string, kind: Kind): Promise<import('node:fs').Sta
 async function dirIsSafe(abs: string): Promise<boolean> {
   if (!(await isInsideOwnRepo(abs))) return false;
   try {
-    const st = await fs.lstat(abs);
+    const st = await spaceFs.lstat(abs);
     return st.isDirectory() && !st.isSymbolicLink();
-  } catch {
+  } catch (err) {
+    if (err instanceof SpaceOwnershipLostError) throw err;
     return true; // missing: nothing to read, and mkdir creates a real one
   }
 }
 
 async function ensureRealDir(abs: string): Promise<void> {
   if (!(await dirIsSafe(abs))) throw conflict(`${path.basename(abs)} is not a directory in the repository`);
-  await fs.mkdir(abs, { recursive: true });
+  await spaceFs.mkdir(abs, { recursive: true });
 }
 
 interface CachedText {
@@ -131,9 +136,17 @@ interface CachedText {
 const textCache = new Map<string, CachedText>();
 const TEXT_CACHE_MAX = 500;
 
-/** Clears cached `.folio/` files on cluster fence, lease release, or acquisition. */
-export function clearSpaceAppearanceCache(): void {
-  textCache.clear();
+/** Clears cached `.folio/` files and compiled site CSS on cluster fence, lease release, or acquisition. */
+export function clearSpaceAppearanceCache(space?: string): void {
+  if (space === undefined) {
+    textCache.clear();
+    siteCssCache.clear();
+    return;
+  }
+  siteCssCache.delete(space);
+  for (const abs of textCache.keys()) {
+    if (spaceFs.spaceSlugForPath(abs) === space) textCache.delete(abs);
+  }
 }
 
 /** A `.folio/<file>` as text with its etag, or null (missing, a symlink, `.folio` itself a symlink). Cached by mtime+size. */
@@ -145,7 +158,7 @@ async function readFolioText(space: string, file: string): Promise<{ content: st
   if (!st) return null;
   const hit = textCache.get(abs);
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return { content: hit.content, etag: hit.etag };
-  const buf = await readRepoBytes(abs);
+  const buf = await spaceFs.readFile(abs);
   const entry: CachedText = { mtimeMs: st.mtimeMs, size: st.size, content: buf.toString('utf8'), etag: sha1(buf) };
   if (textCache.size >= TEXT_CACHE_MAX) textCache.clear();
   textCache.set(abs, entry);
@@ -178,7 +191,10 @@ function assetVersion(st: { size: number; mtimeMs: number }): string {
 async function listAssetEntries(space: string): Promise<AssetEntry[]> {
   const dir = assetsDirAbs(space);
   if (!(await dirIsSafe(appearanceDir(space))) || !(await plainStat(dir, 'dir'))) return [];
-  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  const names = await spaceFs.readdir(dir).catch((err) => {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    return [] as string[];
+  });
   const out: AssetEntry[] = [];
   for (const name of names.sort()) {
     if (!isValidAssetName(name)) continue;
@@ -238,7 +254,7 @@ export interface ServedAsset {
 /** An asset with the headers to serve it: images inline (SVG under the sandbox CSP), fonts as font/*, everything nosniff. Null when absent or mislabeled. */
 export async function readAsset(space: string, name: string): Promise<ServedAsset | null> {
   if (!(await statSiteAsset(space, name))) return null;
-  const bytes = await readRepoBytes(path.join(assetsDirAbs(space), name));
+  const bytes = await spaceFs.readFile(path.join(assetsDirAbs(space), name));
   const type = verifiedAssetType(name, bytes);
   if (!type) return null;
   const headers: Record<string, string> = {
@@ -253,7 +269,10 @@ export async function readAsset(space: string, name: string): Promise<ServedAsse
 
 /** `data:` URI of an asset for the PDF renderer (which loads nothing over the network), or null. */
 async function assetDataUri(space: string, name: string): Promise<string | null> {
-  const asset = await readAsset(space, name).catch(() => null);
+  const asset = await readAsset(space, name).catch((err) => {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    return null;
+  });
   if (!asset) return null;
   const type = asset.headers['Content-Type'];
   // Same treatment as an SVG downloaded for a legacy template (headerFooterImages.ts).
@@ -277,13 +296,16 @@ interface LegacyState {
 }
 
 async function readPlainFile(abs: string): Promise<string | undefined> {
-  return (await plainStat(abs, 'file')) ? readRepoTextFile(abs) : undefined;
+  return (await plainStat(abs, 'file')) ? spaceFs.readTextFile(abs) : undefined;
 }
 
 async function readLegacy(space: string): Promise<LegacyState> {
   const metaAbs = await storage.folioMetaPath(space);
   const state: LegacyState = { hasExportSection: false, metaAbs };
-  const raw = await readPlainFile(metaAbs).catch(() => undefined);
+  const raw = await readPlainFile(metaAbs).catch((err) => {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    return undefined;
+  });
   if (raw !== undefined) {
     try {
       const parsed = JSON.parse(raw) as { export?: unknown };
@@ -306,7 +328,10 @@ async function readLegacy(space: string): Promise<LegacyState> {
     { abs: path.join(repoDir, 'export.css'), owned: false },
   ];
   for (const candidate of chain) {
-    const css = await readPlainFile(candidate.abs).catch(() => undefined);
+    const css = await readPlainFile(candidate.abs).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return undefined;
+    });
     if (css === undefined) continue;
     state.css = css;
     if (candidate.owned) state.cssAbs = candidate.abs;
@@ -362,6 +387,41 @@ export interface SiteCss {
 }
 
 const siteCssCache = new Map<string, { key: string; value: SiteCss }>();
+
+export interface PublicSiteMetaRecord {
+  settings: SiteSettings;
+  css: string | null;
+  cssEtag?: string | null;
+  assets: Record<string, { version: string; size?: number }>;
+  updatedAt: string;
+}
+
+/** Snapshot of `.folio/` public-site metadata for PostgreSQL (`spaces.public_site_meta`), read by non-owner pods without touching disk. */
+export async function buildPublicSiteMeta(space: string): Promise<PublicSiteMetaRecord> {
+  const [settings, siteCss, assetEntries] = await Promise.all([
+    readSiteSettings(space),
+    readSiteCss(space),
+    listAssetEntries(space),
+  ]);
+  const assets: Record<string, { version: string; size?: number }> = {};
+  for (const entry of assetEntries) {
+    assets[entry.name] = { version: entry.version, size: entry.size };
+  }
+  return {
+    settings,
+    css: siteCss && siteCss.css.trim() ? siteCss.css : null,
+    cssEtag: siteCss && siteCss.css.trim() ? siteCss.etag : null,
+    assets,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/** Persists the current `.folio/` public-site snapshot into `spaces.public_site_meta`. */
+export async function syncPublicSiteMeta(space: string): Promise<PublicSiteMetaRecord> {
+  const meta = await buildPublicSiteMeta(space);
+  await spaceTx(space, () => query('UPDATE spaces SET public_site_meta = $2::jsonb WHERE slug = $1', [space, JSON.stringify(meta)]));
+  return meta;
+}
 
 /** The sanitized site stylesheet, or null when `.folio/site.css` does not exist. */
 export async function readSiteCss(space: string): Promise<SiteCss | null> {
@@ -605,7 +665,10 @@ interface AssetPool {
 async function loadAssetPool(space: string): Promise<AssetPool> {
   const pool: AssetPool = { byName: new Map(), bySha: new Map() };
   for (const entry of await listAssetEntries(space)) {
-    const bytes = await fs.readFile(path.join(assetsDirAbs(space), entry.name)).catch(() => null);
+    const bytes = await spaceFs.readFile(path.join(assetsDirAbs(space), entry.name)).catch((err) => {
+      if (err instanceof SpaceOwnershipLostError) throw err;
+      return null;
+    });
     pool.byName.set(entry.name, bytes);
     if (bytes) pool.bySha.set(sha1(bytes), entry.name);
   }
@@ -671,7 +734,10 @@ function validateChange(file: AppearanceFile, content: string): void {
 
 /** `<slug>.folio` without its `export` section, every other key kept; undefined when it cannot be rewritten safely. */
 async function folioMetaWithoutExport(metaAbs: string): Promise<string | undefined> {
-  const raw = await readPlainFile(metaAbs).catch(() => undefined);
+  const raw = await readPlainFile(metaAbs).catch((err) => {
+    if (err instanceof SpaceOwnershipLostError) throw err;
+    return undefined;
+  });
   if (raw === undefined) return undefined;
   try {
     const value = JSON.parse(raw) as unknown;
@@ -698,19 +764,22 @@ async function applyPlan(space: string, plan: Plan, extraAbs: Map<string, string
   for (const [rel, value] of plan) {
     const abs = path.join(contentDir, ...rel.split('/'));
     if (value === null) {
-      if (await plainStat(abs, 'file')) await removeRepoPath(abs);
+      if (await plainStat(abs, 'file')) await spaceFs.rm(abs);
     } else {
       // Never write through a symlink planted at the file's own path.
-      const st = await fs.lstat(abs).catch(() => null);
-      if (st?.isSymbolicLink()) await removeRepoPath(abs);
-      await storage.writeFileAtomic(abs, value);
+      const st = await spaceFs.lstat(abs).catch((err) => {
+        if (err instanceof SpaceOwnershipLostError) throw err;
+        return null;
+      });
+      if (st?.isSymbolicLink()) await spaceFs.rm(abs);
+      await spaceFs.writeFileAtomic(abs, value);
     }
     textCache.delete(abs);
     touched.push(toRepoRel(abs));
   }
   for (const [abs, value] of extraAbs) {
-    if (value === null) await removeRepoPath(abs);
-    else await storage.writeFileAtomic(abs, value);
+    if (value === null) await spaceFs.rm(abs);
+    else await spaceFs.writeFileAtomic(abs, value);
     touched.push(toRepoRel(abs));
   }
   siteCssCache.delete(space);
@@ -793,6 +862,7 @@ export async function writeAppearance(space: string, actor: GitIdentity, changes
     const names = changes.map((c) => `${APPEARANCE_DIR}/${c.file}`).join(', ');
     const message = `settings: update ${names}${migrated ? ' (PDF settings moved into .folio/)' : ''}`;
     await commitTouched(space, touched, message, actor);
+    await syncPublicSiteMeta(space);
     return (await inspect(space)).response;
   });
 }
@@ -815,6 +885,7 @@ export async function uploadAsset(space: string, actor: GitIdentity, name: strin
     const rel = path.posix.join(APPEARANCE_DIR, ASSETS_DIR, name);
     const touched = await applyPlan(space, new Map([[rel, bytes]]), new Map());
     await commitTouched(space, touched, `settings: ${same ? 'update' : 'add'} ${rel}`, actor);
+    await syncPublicSiteMeta(space);
     const st = await statSiteAsset(space, name);
     const info = await storage.getSpaceInfo(space);
     return { name, size: bytes.length, url: info?.visibility === 'public' ? siteAssetUrl(space, name, st?.version) : null };
@@ -830,6 +901,7 @@ export async function deleteAsset(space: string, actor: GitIdentity, name: strin
     const rel = path.posix.join(APPEARANCE_DIR, ASSETS_DIR, name);
     const touched = await applyPlan(space, new Map([[rel, null]]), new Map());
     await commitTouched(space, touched, `settings: remove ${rel}`, actor);
+    await syncPublicSiteMeta(space);
   });
 }
 
@@ -913,7 +985,7 @@ async function readNestedFolioText(space: string, relUnderFolio: string): Promis
   if (!(await dirIsSafe(abs))) return null;
   const file = path.join(abs, path.posix.basename(relUnderFolio));
   if (!(await plainStat(file, 'file'))) return null;
-  const buf = await readRepoBytes(file);
+  const buf = await spaceFs.readFile(file);
   return { content: buf.toString('utf8'), etag: sha1(buf) };
 }
 
@@ -922,8 +994,9 @@ async function pruneEmptyFolioDirs(space: string, relDir: string): Promise<void>
   let dir = relDir;
   while (dir.startsWith(`${APPEARANCE_DIR}/`)) {
     try {
-      await fs.rmdir(path.join(storage.getSpaceDir(space), ...dir.split('/')));
-    } catch {
+      await spaceFs.rmdir(path.join(storage.getSpaceDir(space), ...dir.split('/')));
+    } catch (err) {
+      if (err instanceof SpaceOwnershipLostError) throw err;
       return;
     }
     dir = path.posix.dirname(dir);

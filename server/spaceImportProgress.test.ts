@@ -8,7 +8,7 @@ import {
 } from './spaceImportProgress.js';
 
 describe('space import progress', () => {
-  it('reports monotonic progress only to the user who started the import', () => {
+  it('reports monotonic progress only to the user who started the import', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-09-02T10:00:00Z'));
     startSpaceImport('job-owner', 'user-a');
@@ -16,8 +16,8 @@ describe('space import progress', () => {
     updateSpaceImport('job-owner', { phase: 'scanning', percent: 48, processedFiles: 12, totalFiles: 25 });
     updateSpaceImport('job-owner', { percent: 30 });
 
-    expect(getSpaceImport('job-owner', 'user-b')).toBeUndefined();
-    expect(getSpaceImport('job-owner', 'user-a')).toEqual({
+    expect(await getSpaceImport('job-owner', 'user-b')).toBeUndefined();
+    expect(await getSpaceImport('job-owner', 'user-a')).toEqual({
       id: 'job-owner',
       phase: 'scanning',
       percent: 48,
@@ -29,13 +29,13 @@ describe('space import progress', () => {
     vi.useRealTimers();
   });
 
-  it('marks completed and failed imports as terminal', () => {
+  it('marks completed and failed imports as terminal', async () => {
     startSpaceImport('job-done', 'user');
     finishSpaceImport('job-done');
-    expect(getSpaceImport('job-done', 'user')).toMatchObject({ phase: 'done', percent: 100, done: true });
+    expect(await getSpaceImport('job-done', 'user')).toMatchObject({ phase: 'done', percent: 100, done: true });
 
     startSpaceImport('job-error', 'user');
     failSpaceImport('job-error', 'clone failed');
-    expect(getSpaceImport('job-error', 'user')).toMatchObject({ phase: 'error', done: true, error: 'clone failed' });
+    expect(await getSpaceImport('job-error', 'user')).toMatchObject({ phase: 'error', done: true, error: 'clone failed' });
   });
 });

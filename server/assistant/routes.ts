@@ -14,6 +14,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { clusterRoute } from '../cluster/routeConfig.js';
 import type {
   ActiveAssistantRunResponse,
   AssistantApprovalDecisionResponse,
@@ -324,13 +325,23 @@ async function checkOpenAiServer(userId: string, space: string | null, rawBody: 
 }
 
 export function registerAssistantRoutes(app: FastifyInstance): void {
-  app.get('/api/assistant/settings', async (request) => {
+  const noneRoute = clusterRoute({ kind: 'none' }, 'none');
+  const codexLoginRoute = clusterRoute({ kind: 'codexLogin' }, 'none', true);
+  const spaceAdminRoute = clusterRoute({ kind: 'param', name: 'space' }, 'space-admin', true);
+  const bodySpaceOptionalRoute = clusterRoute(
+    { kind: 'body', field: 'space', fallbackPageField: 'pageId', optionalNone: true },
+    'member',
+    true,
+  );
+  const runRoute = clusterRoute({ kind: 'run', param: 'runId' }, 'member', true);
+
+  app.get('/api/assistant/settings', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     return buildSettingsResponse(user, await authorizedKeySpace(request, user));
   });
 
-  app.get('/api/assistant/models', async (request) => {
+  app.get('/api/assistant/models', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const space = await authorizedKeySpace(request, user);
@@ -362,7 +373,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return { items, error } satisfies AssistantModelsResponse;
   });
 
-  app.put('/api/assistant/settings/model', async (request) => {
+  app.put('/api/assistant/settings/model', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const body = parseBody(updateAssistantModelBodySchema, request.body);
@@ -383,7 +394,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return buildSettingsResponse(user, space);
   });
 
-  app.post('/api/assistant/settings/check', async (request) => {
+  app.post('/api/assistant/settings/check', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const supplied = (request.body as { apiKey?: string } | undefined)?.apiKey?.trim();
@@ -397,7 +408,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     }
   });
 
-  app.put('/api/assistant/settings/key', async (request) => {
+  app.put('/api/assistant/settings/key', noneRoute, async (request) => {
     assertNotDemo('Connecting an AI key');
     session.requireCookieAuth(request);
     const user = request.authUser!;
@@ -417,7 +428,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return { ok: true, apiKeyName: identity.apiKeyName } satisfies AssistantConnectionCheck;
   });
 
-  app.delete('/api/assistant/settings/key', async (request, reply) => {
+  app.delete('/api/assistant/settings/key', noneRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     await assistantStore.deleteCursorKey(user.id);
@@ -428,7 +439,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
 
   // --- Keys of the other providers (personal) -------------------------------
 
-  app.put('/api/assistant/settings/providers/:provider/key', async (request) => {
+  app.put('/api/assistant/settings/providers/:provider/key', noneRoute, async (request) => {
     assertNotDemo('Connecting an AI key');
     session.requireCookieAuth(request);
     const user = request.authUser!;
@@ -440,7 +451,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return { ok: true, apiKeyName: verified.label } satisfies AssistantConnectionCheck;
   });
 
-  app.delete('/api/assistant/settings/providers/:provider/key', async (request, reply) => {
+  app.delete('/api/assistant/settings/providers/:provider/key', noneRoute, async (request, reply) => {
     assertNotDemo('Disconnecting an AI key');
     session.requireCookieAuth(request);
     const user = request.authUser!;
@@ -455,7 +466,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
   // --- Codex: sign in with a ChatGPT subscription (device code) -------------
   // One pending login per user; the CLI's output gives the URL and the code, the finished auth.json is stored encrypted.
 
-  app.post('/api/assistant/settings/providers/codex/login', async (request) => {
+  app.post('/api/assistant/settings/providers/codex/login', codexLoginRoute, async (request) => {
     if (!codexEnabled()) throw notFound('assistant provider');
     assertNotDemo('Connecting an AI account');
     session.requireCookieAuth(request);
@@ -474,13 +485,13 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     }
   });
 
-  app.get('/api/assistant/settings/providers/codex/login', async (request) => {
+  app.get('/api/assistant/settings/providers/codex/login', codexLoginRoute, async (request) => {
     if (!codexEnabled()) throw notFound('assistant provider');
     session.requireCookieAuth(request);
     return getCodexLoginState(request.authUser!.id) satisfies AssistantCodexLoginState;
   });
 
-  app.delete('/api/assistant/settings/providers/codex/login', async (request) => {
+  app.delete('/api/assistant/settings/providers/codex/login', codexLoginRoute, async (request) => {
     if (!codexEnabled()) throw notFound('assistant provider');
     assertNotDemo('Connecting an AI account');
     session.requireCookieAuth(request);
@@ -488,7 +499,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return { status: 'idle' } satisfies AssistantCodexLoginState;
   });
 
-  app.post('/api/assistant/settings/providers/:provider/check', async (request) => {
+  app.post('/api/assistant/settings/providers/:provider/check', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const provider = parseCredentialProvider((request.params as { provider: string }).provider);
@@ -502,7 +513,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
   });
 
   // OpenAI-compatible: the models the server offers, for the "load models" button (personal level).
-  app.post('/api/assistant/settings/providers/openai/models', async (request) => {
+  app.post('/api/assistant/settings/providers/openai/models', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     if (!(await sharedKeys.getPersonalKeysAllowed())) throw forbidden('Personal AI keys are disabled on this instance');
@@ -514,14 +525,14 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
   // admin), used by every member's runs in that space unless they have their
   // own key (and the instance policy allows it). Never returned, only the name.
 
-  app.get('/api/spaces/:space/assistant-key', async (request) => {
+  app.get('/api/spaces/:space/assistant-key', spaceAdminRoute, async (request) => {
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
     await requireSpaceKeyAdmin(request, space);
     return sharedKeys.buildSpaceKeyInfo(space);
   });
 
-  app.put('/api/spaces/:space/assistant-key', async (request) => {
+  app.put('/api/spaces/:space/assistant-key', spaceAdminRoute, async (request) => {
     assertNotDemo('Connecting an AI key');
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
@@ -532,7 +543,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return sharedKeys.buildSpaceKeyInfo(space);
   });
 
-  app.delete('/api/spaces/:space/assistant-key', async (request, reply) => {
+  app.delete('/api/spaces/:space/assistant-key', spaceAdminRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
     const user = await requireSpaceKeyAdmin(request, space);
@@ -544,14 +555,14 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
 
   // The same for the other providers, one key per provider and space.
 
-  app.get('/api/spaces/:space/assistant-providers/:provider/key', async (request) => {
+  app.get('/api/spaces/:space/assistant-providers/:provider/key', spaceAdminRoute, async (request) => {
     session.requireCookieAuth(request);
     const { space, provider: rawProvider } = request.params as { space: string; provider: string };
     await requireSpaceKeyAdmin(request, space);
     return buildProviderKeyInfo(parseKeyProvider(rawProvider), 'space', space);
   });
 
-  app.put('/api/spaces/:space/assistant-providers/:provider/key', async (request) => {
+  app.put('/api/spaces/:space/assistant-providers/:provider/key', spaceAdminRoute, async (request) => {
     assertNotDemo('Connecting an AI key');
     session.requireCookieAuth(request);
     const { space, provider: rawProvider } = request.params as { space: string; provider: string };
@@ -563,14 +574,14 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return buildProviderKeyInfo(provider, 'space', space);
   });
 
-  app.post('/api/spaces/:space/assistant-providers/openai/models', async (request) => {
+  app.post('/api/spaces/:space/assistant-providers/openai/models', spaceAdminRoute, async (request) => {
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
     await requireSpaceKeyAdmin(request, space);
     return loadOpenAiModels(request.body, { scope: 'space', space });
   });
 
-  app.delete('/api/spaces/:space/assistant-providers/:provider/key', async (request, reply) => {
+  app.delete('/api/spaces/:space/assistant-providers/:provider/key', spaceAdminRoute, async (request, reply) => {
     assertNotDemo('Disconnecting an AI key');
     session.requireCookieAuth(request);
     const { space, provider: rawProvider } = request.params as { space: string; provider: string };
@@ -582,7 +593,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return null;
   });
 
-  app.get('/api/assistant/chat', async (request) => {
+  app.get('/api/assistant/chat', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const conversationId = queryString(request.query, 'conversationId') || undefined;
@@ -610,7 +621,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     } satisfies AssistantConversation;
   });
 
-  app.put('/api/assistant/messages/:messageId/feedback', async (request) => {
+  app.put('/api/assistant/messages/:messageId/feedback', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const { messageId } = request.params as { messageId: string };
@@ -621,7 +632,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return { messageId, rating: body.rating } satisfies AssistantFeedbackResponse;
   });
 
-  app.post('/api/assistant/conversations/:conversationId/survey', async (request, reply) => {
+  app.post('/api/assistant/conversations/:conversationId/survey', noneRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const { conversationId } = request.params as { conversationId: string };
@@ -642,7 +653,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
-  app.get('/api/assistant/conversations', async (request) => {
+  app.get('/api/assistant/conversations', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const items = (await assistantStore.listConversations(user.id)).map((conversation) => ({
@@ -658,7 +669,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
 
   // --- Continuous runs (05.09.2026) ----------------------------------------
 
-  app.post('/api/assistant/runs', async (request, reply) => {
+  app.post('/api/assistant/runs', bodySpaceOptionalRoute, async (request, reply) => {
     assertNotDemo('The AI assistant');
     session.requireCookieAuth(request);
     const { runId, conversationId } = await startRunForRequest(request);
@@ -668,7 +679,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
 
   // The panel was opened (or its conversation switched): prepare for the next message. Same checks as a run;
   // the preparation itself runs after the 202 and costs no model tokens (warm.ts).
-  app.post('/api/assistant/warm', async (request, reply) => {
+  app.post('/api/assistant/warm', bodySpaceOptionalRoute, async (request, reply) => {
     assertNotDemo('The AI assistant');
     session.requireCookieAuth(request);
     const user = request.authUser!;
@@ -677,13 +688,13 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     const conversation = input.conversationId ? await assistantStore.findConversation(input.conversationId, user.id) : null;
     if (input.conversationId && !conversation) throw notFound('assistant conversation');
     reply.status(202);
-    if (warmRateLimitAllows(user.id, [input.conversationId ?? null, navigation.space, navigation.pageId, input.runMode])) {
+    if (await warmRateLimitAllows(user.id, [input.conversationId ?? null, navigation.space, navigation.pageId, input.runMode])) {
       void warmAssistant({ user, space: navigation.space, pageId: navigation.pageId, currentPath: input.currentPath ?? null, runMode: input.runMode, conversation });
     }
     return {};
   });
 
-  app.get('/api/assistant/runs/:runId/events', async (request, reply) => {
+  app.get('/api/assistant/runs/:runId/events', runRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     const user = request.authUser!;
     const { runId } = request.params as { runId: string };
@@ -691,12 +702,12 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     await streamRunEvents(request, reply, runId, since, (run) => run.userId === user.id);
   });
 
-  app.get('/api/assistant/runs/active', async (request) => {
+  app.get('/api/assistant/runs/active', noneRoute, async (request) => {
     session.requireCookieAuth(request);
     return { run: runs.getActiveRunForUser(request.authUser!.id) } satisfies ActiveAssistantRunResponse;
   });
 
-  app.post('/api/assistant/runs/:runId/stop', async (request, reply) => {
+  app.post('/api/assistant/runs/:runId/stop', runRoute, async (request, reply) => {
     session.requireCookieAuth(request);
     const { runId } = request.params as { runId: string };
     const stopped = await runs.stop(runId, request.authUser!.id);
@@ -705,7 +716,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     return { stopped: true };
   });
 
-  app.post('/api/assistant/runs/:runId/approvals/:approvalId', async (request) => {
+  app.post('/api/assistant/runs/:runId/approvals/:approvalId', runRoute, async (request) => {
     session.requireCookieAuth(request);
     const { runId, approvalId } = request.params as { runId: string; approvalId: string };
     const { decision } = parseBody(assistantApprovalDecisionBodySchema, request.body);
@@ -717,7 +728,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
 
   // --- Backward-compatible wrapper: same request, same response shape -----
 
-  app.post('/api/assistant/chat/stream', async (request, reply) => {
+  app.post('/api/assistant/chat/stream', bodySpaceOptionalRoute, async (request, reply) => {
     assertNotDemo('The AI assistant');
     session.requireCookieAuth(request);
     // Everything that can refuse (space/page access, key, runtime) happens in
@@ -764,7 +775,7 @@ export function registerAssistantRoutes(app: FastifyInstance): void {
     });
   });
 
-  app.post('/api/assistant/chat/:conversationId/stop', async (request, reply) => {
+  app.post('/api/assistant/chat/:conversationId/stop', clusterRoute({ kind: 'conversationRun', param: 'conversationId' }, 'member', true), async (request, reply) => {
     session.requireCookieAuth(request);
     const { conversationId } = request.params as { conversationId: string };
     const active = runs.getActiveRunForConversation(conversationId);

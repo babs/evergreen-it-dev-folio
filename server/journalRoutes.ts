@@ -12,12 +12,13 @@ import type { FastifyInstance } from 'fastify';
 import { updateJournalSettingsBodySchema, type JournalDayResponse, type JournalListResponse, type JournalSettings } from '../shared/journal.js';
 import { recordAudit } from './audit.js';
 import * as session from './auth/session.js';
+import { clusterRoute } from './cluster/routeConfig.js';
 import { assertNotDemo } from './demo.js';
 import * as journal from './journal.js';
 import { parseBody } from './validate.js';
 
 export function registerJournalRoutes(app: FastifyInstance): void {
-  app.patch('/api/spaces/:space/journal-settings', async (request): Promise<{ slug: string; journal: JournalSettings | null }> => {
+  app.patch('/api/spaces/:space/journal-settings', clusterRoute({ kind: 'param', name: 'space' }, 'member', true), async (request): Promise<{ slug: string; journal: JournalSettings | null }> => {
     assertNotDemo('Changing the journal settings');
     session.requireCookieAuth(request);
     const { space } = request.params as { space: string };
@@ -29,7 +30,7 @@ export function registerJournalRoutes(app: FastifyInstance): void {
     return { slug: space, journal: current };
   });
 
-  app.get('/api/spaces/:space/journal', async (request): Promise<JournalListResponse> => {
+  app.get('/api/spaces/:space/journal', clusterRoute({ kind: 'param', name: 'space' }, 'member'), async (request): Promise<JournalListResponse> => {
     const { space } = request.params as { space: string };
     const query = request.query as { from?: string; to?: string };
     const role = await session.requireSpaceRole(request, space, 'viewer');
@@ -39,7 +40,7 @@ export function registerJournalRoutes(app: FastifyInstance): void {
     return journal.listDays(space, from, to, readable);
   });
 
-  app.post('/api/spaces/:space/journal/:date', async (request, reply): Promise<JournalDayResponse> => {
+  app.post('/api/spaces/:space/journal/:date', clusterRoute({ kind: 'param', name: 'space' }, 'member'), async (request, reply): Promise<JournalDayResponse> => {
     const { space, date } = request.params as { space: string; date: string };
     await session.requireSpaceRole(request, space, 'editor');
     session.requireWriteScope(request);
